@@ -30,6 +30,8 @@ function M.create_side_buffer(prefix, width_percent, filetype)
 
 	M.close_existing_buffer(prefix)
 
+	local source_win = vim.api.nvim_get_current_win()
+
 	vim.cmd("rightbelow vertical split")
 	local win = vim.api.nvim_get_current_win()
 	local width = math.floor(vim.o.columns * width_percent)
@@ -43,7 +45,7 @@ function M.create_side_buffer(prefix, width_percent, filetype)
 	vim.wo[win].signcolumn = "no"
 	vim.wo[win].wrap = true
 
-	return win, buf
+	return win, buf, source_win
 end
 
 -- Helper to create main buffer (replaces current buffer)

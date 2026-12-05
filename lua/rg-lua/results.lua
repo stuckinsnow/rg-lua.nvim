@@ -88,18 +88,28 @@ function M.create_interactive_output(search_output, files, search_terms, search_
 	end
 
 	-- Add grouped results in grug-far style
+	local line_targets = {}
 	for _, file_path in ipairs(file_order) do
 		-- Add filename
 		table.insert(lines, file_path)
+		local first_match = file_results[file_path][1]
+		line_targets[#lines] = {
+			file = file_path,
+			lnum = first_match and tonumber(first_match.line_num) or 1,
+		}
 
 		-- Add results for this file with line numbers
 		for _, result in ipairs(file_results[file_path]) do
 			table.insert(lines, string.format("%s:%s", result.line_num, result.content))
+			line_targets[#lines] = {
+				file = file_path,
+				lnum = tonumber(result.line_num),
+			}
 		end
 		table.insert(lines, "")
 	end
 
-	return lines
+	return lines, line_targets
 end
 
 return M

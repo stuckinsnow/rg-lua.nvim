@@ -59,8 +59,50 @@ function M.get_search_mode(search_terms, callback)
 	end
 end
 
-function M.show_results_buffer(markdown_lines, files, search_terms)
-	local win, buf = utils.create_results_buffer("search_results", "rg-results")
+local function is_normal_window(win)
+	return win
+		and vim.api.nvim_win_is_valid(win)
+		and vim.api.nvim_win_get_config(win).relative == ""
+end
+
+local function open_target_location(target, results_win, source_win)
+	if vim.fn.filereadable(target.file) == 0 then
+		vim.notify("File not readable: " .. target.file, vim.log.levels.ERROR)
+		return
+	end
+
+	local rg_lua = require("rg-lua")
+	if not rg_lua.config.use_main_buffer then
+		local target_win = nil
+		if is_normal_window(source_win) and source_win ~= results_win then
+			target_win = source_win
+		else
+			for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+				if w ~= results_win and is_normal_window(w) then
+					target_win = w
+					break
+				end
+			end
+		end
+
+		if target_win then
+			vim.api.nvim_set_current_win(target_win)
+		else
+			vim.cmd("leftabove vertical split")
+		end
+	end
+
+	vim.cmd("edit " .. vim.fn.fnameescape(target.file))
+
+	local line_count = vim.api.nvim_buf_line_count(0)
+	local lnum = math.max(1, math.min(target.lnum or 1, line_count))
+	vim.api.nvim_win_set_cursor(0, { lnum, 0 })
+	vim.cmd("normal! zvzz")
+end
+
+function M.show_results_buffer(markdown_lines, files, search_terms, line_targets)
+	local win, buf, source_win = utils.create_results_buffer("search_results", "rg-results")
+	line_targets = line_targets or {}
 
 	vim.api.nvim_buf_set_lines(buf, 0, -1, false, markdown_lines)
 	vim.bo[buf].modifiable = false
@@ -93,6 +135,13 @@ function M.show_results_buffer(markdown_lines, files, search_terms)
 	end, { buffer = buf, nowait = true, desc = "Close search results" })
 
 	vim.keymap.set("n", "<CR>", function()
+		local cursor_line = vim.api.nvim_win_get_cursor(0)[1]
+		local target = line_targets[cursor_line]
+		if target then
+			open_target_location(target, win, source_win)
+			return
+		end
+
 		if #files == 0 then
 			vim.notify("No files to open", vim.log.levels.WARN)
 			return
@@ -113,7 +162,7 @@ function M.show_results_buffer(markdown_lines, files, search_terms)
 				end,
 			},
 		})
-	end, { buffer = buf, nowait = true, desc = "Open file picker" })
+	end, { buffer = buf, nowait = true, desc = "Jump to match or open file picker" })
 
 	vim.keymap.set("n", "s", function()
 		local filename = vim.fn.input("Save to file: ", "search_results_" .. os.date("%Y%m%d_%H%M%S") .. ".txt")
@@ -135,7 +184,11 @@ function M.show_results_buffer(markdown_lines, files, search_terms)
 	local buffer_type = rg_lua.config.use_main_buffer and "main buffer" or "side buffer"
 
 	vim.notify(
-		string.format("Search results in %s: %d files | <CR>=pick file, s=save to file, q=close", buffer_type, #files),
+		string.format(
+			"Search results in %s: %d files | <CR>=jump/pick file, s=save to file, q=close",
+			buffer_type,
+			#files
+		),
 		vim.log.levels.INFO
 	)
 end
