@@ -12,8 +12,10 @@ function M.close_existing_buffer(name_pattern)
 						vim.api.nvim_win_close(win, true)
 					end
 				end
-				-- Delete the buffer
-				vim.api.nvim_buf_delete(buf, { force = true })
+				-- Delete the buffer if still valid (e.g. not already wiped by bufhidden=wipe)
+				if vim.api.nvim_buf_is_valid(buf) then
+					vim.api.nvim_buf_delete(buf, { force = true })
+				end
 			end
 		end
 	end

@@ -17,12 +17,25 @@ function M.setup(opts)
 		return
 	end
 
-	-- Setup search functionality
+	-- Setup search and replace functionality
 	require("rg-lua.search").setup()
+	require("rg-lua.replace").setup()
 end
 
 function M.search()
 	require("rg-lua.search").search_files()
+end
+
+function M.replace(opts)
+	return require("rg-lua.replace").open(opts)
+end
+
+function M.replace_file(opts)
+	return require("rg-lua.replace").open_file(opts)
+end
+
+function M.close_replace()
+	require("rg-lua.replace").close()
 end
 
 function M.check_dependencies()
