@@ -219,6 +219,86 @@ function M.parse_paths(paths_text)
 	return paths
 end
 
+--- Escape ripgrep (Rust regex / PCRE2) metacharacters so a term matches literally inside a regex.
+---@param str string
+---@return string
+function M.escape_regex(str)
+	return (str:gsub("([\\^$.|?*+()%[%]{}])", "\\%1"))
+end
+
+--- Build the effective ripgrep regex pattern for a given query_mode ("pattern" | "or" | "and").
+---@param search string|nil
+---@param query_mode string|nil
+---@return string pattern, string[] terms, boolean needs_pcre
+function M.build_query_pattern(search, query_mode)
+	if not search or search == "" then
+		return "", {}, false
+	end
+	if query_mode ~= "or" and query_mode ~= "and" then
+		return search, {}, false
+	end
+
+	local terms = M.split_args(search)
+	if #terms == 0 then
+		return "", {}, false
+	end
+
+	local escaped = {}
+	for _, term in ipairs(terms) do
+		table.insert(escaped, M.escape_regex(term))
+	end
+
+	if #terms == 1 then
+		return escaped[1], terms, false
+	end
+
+	if query_mode == "and" then
+		local parts = { "^" }
+		for _, esc in ipairs(escaped) do
+			table.insert(parts, "(?=.*" .. esc .. ")")
+		end
+		table.insert(parts, ".*$")
+		return table.concat(parts), terms, true
+	end
+
+	return table.concat(escaped, "|"), terms, false
+end
+
+--- Determine whether a search is effectively case-insensitive given flag_info and raw search text.
+---@param raw_search string|nil
+---@param flag_info table
+---@return boolean
+function M.effective_ignore_case(raw_search, flag_info)
+	if flag_info.case_mode == "ignore" then
+		return true
+	end
+	if flag_info.case_mode == "sensitive" then
+		return false
+	end
+	-- smart-case: case-insensitive iff the search text contains no uppercase ASCII letters
+	return not (raw_search and raw_search:match("%u") ~= nil)
+end
+
+--- Strip -F / --fixed-strings from a list of user flags (used for OR/AND multi-term regex queries).
+---@param tokens string[]
+---@return string[]
+local function strip_fixed_tokens(tokens)
+	local out = {}
+	for _, tok in ipairs(tokens) do
+		if tok == "-F" or tok == "--fixed-strings" then
+			-- skip
+		elseif tok:match("^%-[a-zA-Z]+$") and tok:find("F", 2, true) then
+			local cleaned = tok:gsub("F", "")
+			if cleaned ~= "-" then
+				table.insert(out, cleaned)
+			end
+		else
+			table.insert(out, tok)
+		end
+	end
+	return out
+end
+
 --- Build base ripgrep flags shared by search and replace preview commands.
 ---@param opts table
 ---@return string[], table flag_info
@@ -226,8 +306,18 @@ function M.build_common_flags(opts)
 	local flags = {}
 	local user_flags = M.split_args(opts.flags)
 	local info = M.parse_flags_info(opts.flags)
+	local is_multi_term = opts.query_mode == "or" or opts.query_mode == "and"
 
-	if not info.has_explicit_case then
+	if is_multi_term then
+		user_flags = strip_fixed_tokens(user_flags)
+		info.fixed_strings = false
+	end
+
+	if opts.force_case_mode == "ignore" then
+		table.insert(flags, "--ignore-case")
+	elseif opts.force_case_mode == "sensitive" then
+		table.insert(flags, "--case-sensitive")
+	elseif not info.has_explicit_case then
 		if opts.case_mode == "ignore" then
 			table.insert(flags, "--ignore-case")
 		elseif opts.case_mode == "sensitive" then
@@ -237,7 +327,7 @@ function M.build_common_flags(opts)
 		end
 	end
 
-	if opts.fixed_strings and not info.fixed_strings then
+	if not is_multi_term and opts.fixed_strings and not info.fixed_strings then
 		table.insert(flags, "--fixed-strings")
 		info.fixed_strings = true
 	end
@@ -248,16 +338,28 @@ function M.build_common_flags(opts)
 	end
 
 	local has_git_exclude = false
+	local has_max_count = false
 	for _, f in ipairs(user_flags) do
-		table.insert(flags, f)
+		if opts.force_case_mode and (f == "-i" or f == "--ignore-case" or f == "-s" or f == "--case-sensitive" or f == "-S" or f == "--smart-case") then
+			-- overridden by force_case_mode
+		else
+			table.insert(flags, f)
+		end
 		if f == "!.git" then
 			has_git_exclude = true
+		end
+		if f == "-m" or f == "--max-count" or vim.startswith(f, "--max-count=") or f:match("^%-m%d+$") then
+			has_max_count = true
 		end
 	end
 
 	if info.hidden and not has_git_exclude then
 		table.insert(flags, "--glob")
 		table.insert(flags, "!.git")
+	end
+
+	if opts.unique and not has_max_count then
+		table.insert(flags, "--max-count=1")
 	end
 
 	if opts.scope ~= "file" then
@@ -283,7 +385,7 @@ function M.short_display_path(path, cwd)
 	if vim.startswith(norm_path, norm_base .. "/") then
 		return norm_path:sub(#norm_base + 2)
 	end
-	return path:gsub("^%./", "")
+	return (path:gsub("^%./", ""))
 end
 
 ---@param path string
@@ -306,6 +408,18 @@ function M.format_case_label(case_mode)
 		return "Case Sensitive"
 	end
 	return "Smart Case"
+end
+
+---@param query_mode string|nil
+---@param fixed_strings boolean
+---@return string
+function M.format_query_mode_label(query_mode, fixed_strings)
+	if query_mode == "or" then
+		return "OR"
+	elseif query_mode == "and" then
+		return "AND"
+	end
+	return fixed_strings and "Fixed" or "Regex"
 end
 
 return M

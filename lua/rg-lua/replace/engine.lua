@@ -1,11 +1,88 @@
 local M = {}
 
+local apply = require("rg-lua.replace.apply")
 local parse = require("rg-lua.replace.parse")
 
 local FIELD_SEP = "\031" -- ASCII Unit Separator, safe against colons in paths/lines
 
 M.split_args = parse.split_args
 M.parse_flags_info = parse.parse_flags_info
+
+local function is_word_char(byte)
+	if not byte then
+		return false
+	end
+	return (byte >= 48 and byte <= 57) -- 0-9
+		or (byte >= 65 and byte <= 90) -- A-Z
+		or (byte >= 97 and byte <= 122) -- a-z
+		or byte == 95 -- _
+end
+
+--- Compute individual byte-offset submatches for a list of literal terms on a line.
+--- Used for line-level AND queries so each matched term is highlighted individually instead of the whole line.
+---@param line_text string
+---@param terms string[]
+---@param ignore_case boolean
+---@param word_only boolean
+---@return table[]
+function M.find_term_submatches(line_text, terms, ignore_case, word_only)
+	local haystack = ignore_case and line_text:lower() or line_text
+	local use_exact_len = (#haystack == #line_text)
+	local spans = {}
+
+	for _, term in ipairs(terms) do
+		if term ~= "" then
+			local needle = ignore_case and term:lower() or term
+			local init = 1
+			while init <= #haystack do
+				local s, e = haystack:find(needle, init, true)
+				if not s then
+					break
+				end
+				local ok = true
+				if word_only then
+					local prev_b = s > 1 and haystack:byte(s - 1) or nil
+					local next_b = e < #haystack and haystack:byte(e + 1) or nil
+					if is_word_char(prev_b) or is_word_char(next_b) then
+						ok = false
+					end
+				end
+				if ok and (use_exact_len or e <= #line_text) then
+					table.insert(spans, {
+						start = s - 1,
+						["end"] = e,
+						text = line_text:sub(s, e),
+					})
+				end
+				init = s + 1
+			end
+		end
+	end
+
+	table.sort(spans, function(a, b)
+		if a.start ~= b.start then
+			return a.start < b.start
+		end
+		return a["end"] > b["end"]
+	end)
+
+	local merged = {}
+	for _, sp in ipairs(spans) do
+		local last = merged[#merged]
+		if not last then
+			table.insert(merged, sp)
+		elseif sp.start < last["end"] then
+			if sp["end"] > last["end"] then
+				last["end"] = sp["end"]
+				last.text = line_text:sub(last.start + 1, last["end"])
+			end
+		else
+			table.insert(merged, sp)
+		end
+	end
+
+	return merged
+end
 
 --- Check whether a replacement string uses ripgrep capture references ($1, ${name}, $0, etc.)
 ---@param replace_text string
@@ -80,8 +157,10 @@ end
 --- Parse ripgrep --json stdout into grouped file match structures.
 ---@param stdout string
 ---@param opts table
+---@param extra table|nil
 ---@return table
-local function parse_json_results(stdout, opts)
+local function parse_json_results(stdout, opts, extra)
+	extra = extra or {}
 	local file_map = {}
 	local file_order = {}
 	local total_matches = 0
@@ -104,7 +183,10 @@ local function parse_json_results(stdout, opts)
 			local text = (data.lines and data.lines.text or ""):gsub("\r?\n$", "")
 
 			local submatches = {}
-			if type(data.submatches) == "table" then
+			if extra.and_terms and #extra.and_terms > 0 then
+				submatches = M.find_term_submatches(text, extra.and_terms, extra.ignore_case, extra.word_only)
+			end
+			if #submatches == 0 and type(data.submatches) == "table" then
 				for _, sm in ipairs(data.submatches) do
 					if type(sm.start) == "number" and type(sm["end"]) == "number" then
 						table.insert(submatches, {
@@ -200,6 +282,180 @@ local function apply_rg_replace_output(stdout, parsed, opts)
 	end
 end
 
+local function empty_results()
+	return {
+		files = {},
+		file_map = {},
+		total_matches = 0,
+		total_lines = 0,
+		total_files = 0,
+	}
+end
+
+--- Check whether all terms appear somewhere across a file group's matched lines.
+---@param file_group table
+---@param terms string[]
+---@param ignore_case boolean
+---@param word_only boolean
+---@return boolean
+local function file_group_has_all_terms(file_group, terms, ignore_case, word_only)
+	for _, term in ipairs(terms) do
+		local found = false
+		for _, m in ipairs(file_group.matches) do
+			if #M.find_term_submatches(m.text, { term }, ignore_case, word_only) > 0 then
+				found = true
+				break
+			end
+		end
+		if not found then
+			return false
+		end
+	end
+	return true
+end
+
+--- Run file-level AND search across the repo: find files containing ALL terms anywhere in the file,
+--- then gather match counts and first-match coordinates for those files.
+local function run_files_and_search(opts, terms, sys_opts, active_jobs, is_cancelled, callback)
+	local base_info = parse.parse_flags_info(opts.flags)
+	local ignore_case = parse.effective_ignore_case(opts.search, base_info)
+	local force_case = ignore_case and "ignore" or "sensitive"
+
+	local list_opts = vim.tbl_extend("force", opts, {
+		unique = false,
+		force_case_mode = force_case,
+	})
+	local list_flags = parse.build_common_flags(list_opts)
+	local target_paths = parse.parse_paths(opts.paths)
+
+	local remaining = #terms
+	local term_files = {}
+	local term_sets = {}
+	local failed = false
+
+	for idx, term in ipairs(terms) do
+		local cmd = { "rg", "--files-with-matches", "--color=never" }
+		vim.list_extend(cmd, list_flags)
+		table.insert(cmd, "--")
+		table.insert(cmd, parse.escape_regex(term))
+		if #target_paths > 0 then
+			vim.list_extend(cmd, target_paths)
+		else
+			table.insert(cmd, ".")
+		end
+
+		local job = vim.system(cmd, sys_opts, function(result)
+			if is_cancelled() or failed then
+				return
+			end
+			if result.code == 2 then
+				failed = true
+				local err_msg = (result.stderr or "ripgrep error"):gsub("^%s+", ""):gsub("%s+$", "")
+				vim.schedule(function()
+					if not is_cancelled() then
+						callback(nil, err_msg)
+					end
+				end)
+				return
+			end
+
+			local ordered = {}
+			local set = {}
+			if result.code == 0 and result.stdout then
+				for line in result.stdout:gmatch("[^\r\n]+") do
+					if line ~= "" and not set[line] then
+						set[line] = true
+						table.insert(ordered, line)
+					end
+				end
+			end
+			term_files[idx] = ordered
+			term_sets[idx] = set
+			remaining = remaining - 1
+
+			if remaining > 0 then
+				return
+			end
+
+			local intersected = {}
+			for _, fpath in ipairs(term_files[1] or {}) do
+				local in_all = true
+				for j = 2, #terms do
+					if not (term_sets[j] and term_sets[j][fpath]) then
+						in_all = false
+						break
+					end
+				end
+				if in_all then
+					table.insert(intersected, fpath)
+				end
+			end
+
+			if #intersected == 0 then
+				vim.schedule(function()
+					if not is_cancelled() then
+						callback(empty_results(), nil)
+					end
+				end)
+				return
+			end
+
+			-- Gather match counts and first-match positions for intersected files
+			local detail_limit = 250
+			local detail_paths = {}
+			for i = 1, math.min(#intersected, detail_limit) do
+				table.insert(detail_paths, intersected[i])
+			end
+
+			local or_parts = {}
+			for _, t in ipairs(terms) do
+				table.insert(or_parts, parse.escape_regex(t))
+			end
+			local or_pattern = table.concat(or_parts, "|")
+
+			local detail_opts = vim.tbl_extend("force", opts, {
+				files_filter = "",
+				glob = "",
+				force_case_mode = force_case,
+			})
+			local detail_flags = parse.build_common_flags(detail_opts)
+			local json_cmd = { "rg", "--json" }
+			vim.list_extend(json_cmd, detail_flags)
+			table.insert(json_cmd, "--")
+			table.insert(json_cmd, or_pattern)
+			vim.list_extend(json_cmd, detail_paths)
+
+			local detail_job = vim.system(json_cmd, sys_opts, function(det_res)
+				if is_cancelled() then
+					return
+				end
+				local parsed = parse_json_results(det_res.stdout or "", opts)
+				-- Append any intersected files beyond detail_limit so every matching file is listed
+				for i = detail_limit + 1, #intersected do
+					local fpath = intersected[i]
+					if not parsed.file_map[fpath] then
+						local group = {
+							path = fpath,
+							matches = {},
+							match_count = 0,
+						}
+						parsed.file_map[fpath] = group
+						table.insert(parsed.files, group)
+						parsed.total_files = parsed.total_files + 1
+					end
+				end
+				vim.schedule(function()
+					if not is_cancelled() then
+						callback(parsed, nil)
+					end
+				end)
+			end)
+			table.insert(active_jobs, detail_job)
+		end)
+		table.insert(active_jobs, job)
+	end
+end
+
 --- Run an async search (and optional capture-group preview) using ripgrep.
 --- Returns a handle with :cancel().
 ---@param opts table
@@ -221,32 +477,48 @@ function M.search(opts, callback)
 		end,
 	}
 
-	if not opts.search or opts.search == "" then
+	local pattern, terms, needs_pcre = parse.build_query_pattern(opts.search, opts.query_mode)
+	if pattern == "" then
 		vim.schedule(function()
 			if not cancelled then
-				callback({
-					files = {},
-					file_map = {},
-					total_matches = 0,
-					total_lines = 0,
-					total_files = 0,
-				}, nil)
+				callback(empty_results(), nil)
 			end
 		end)
+		return handle
+	end
+
+	local sys_opts = { text = true }
+	if opts.cwd and opts.cwd ~= "" then
+		sys_opts.cwd = opts.cwd
+	end
+
+	-- File-level AND in "files" mode: match files containing ALL terms anywhere in the file
+	if opts.mode == "files" and opts.query_mode == "and" and #terms >= 2 and opts.scope ~= "file" then
+		run_files_and_search(opts, terms, sys_opts, active_jobs, function()
+			return cancelled
+		end, callback)
 		return handle
 	end
 
 	local common, flag_info = parse.build_common_flags(opts)
 	local target_paths = opts.scope ~= "file" and parse.parse_paths(opts.paths) or {}
 	local json_cmd = { "rg", "--json" }
+
+	local use_file_scope_and = (opts.mode == "files" and opts.query_mode == "and" and #terms >= 2 and opts.scope == "file")
+	local effective_pattern = pattern
+	if use_file_scope_and then
+		local or_parts = {}
+		for _, t in ipairs(terms) do
+			table.insert(or_parts, parse.escape_regex(t))
+		end
+		effective_pattern = table.concat(or_parts, "|")
+	elseif needs_pcre then
+		table.insert(json_cmd, "-P")
+	end
+
 	vim.list_extend(json_cmd, common)
 	table.insert(json_cmd, "--")
-	table.insert(json_cmd, opts.search)
-
-	local sys_opts = { text = true }
-	if opts.cwd and opts.cwd ~= "" then
-		sys_opts.cwd = opts.cwd
-	end
+	table.insert(json_cmd, effective_pattern)
 
 	if opts.scope == "file" then
 		if opts.stdin ~= nil then
@@ -259,6 +531,8 @@ function M.search(opts, callback)
 	else
 		table.insert(json_cmd, ".")
 	end
+
+	local ignore_case = parse.effective_ignore_case(opts.search, flag_info)
 
 	local job = vim.system(json_cmd, sys_opts, function(result)
 		if cancelled then
@@ -275,9 +549,29 @@ function M.search(opts, callback)
 			return
 		end
 
-		local parsed = parse_json_results(result.stdout or "", opts)
+		local parse_extra = nil
+		if needs_pcre and not use_file_scope_and then
+			parse_extra = {
+				and_terms = terms,
+				ignore_case = ignore_case,
+				word_only = flag_info.word,
+			}
+		end
 
-		if parsed.total_matches == 0 or not M.uses_capture_groups(opts.replace, flag_info.fixed_strings) then
+		local parsed = parse_json_results(result.stdout or "", opts, parse_extra)
+
+		if use_file_scope_and and #parsed.files > 0 then
+			if not file_group_has_all_terms(parsed.files[1], terms, ignore_case, flag_info.word) then
+				parsed = empty_results()
+			end
+		end
+
+		local allow_replace_preview = (opts.mode == nil or opts.mode == "replace") and opts.query_mode ~= "and"
+		if
+			parsed.total_matches == 0
+			or not allow_replace_preview
+			or not M.uses_capture_groups(opts.replace, flag_info.fixed_strings)
+		then
 			vim.schedule(function()
 				if not cancelled then
 					callback(parsed, nil)
@@ -302,7 +596,7 @@ function M.search(opts, callback)
 		end
 		vim.list_extend(rep_cmd, common)
 		table.insert(rep_cmd, "--")
-		table.insert(rep_cmd, opts.search)
+		table.insert(rep_cmd, effective_pattern)
 		if opts.scope == "file" then
 			if opts.stdin == nil and opts.file_path and opts.file_path ~= "" then
 				table.insert(rep_cmd, opts.file_path)
@@ -333,143 +627,6 @@ function M.search(opts, callback)
 	return handle
 end
 
---- Apply replacements to an open Neovim buffer (preserving undo history).
----@param buf integer
----@param matches table[]
----@param write_if_clean boolean
----@return integer replaced_count, string|nil err
-local function replace_in_buffer(buf, matches, write_if_clean)
-	if not vim.api.nvim_buf_is_valid(buf) then
-		return 0, "Buffer is no longer valid"
-	end
-	if not vim.bo[buf].modifiable then
-		return 0, "Buffer is not modifiable"
-	end
-
-	local was_modified = vim.bo[buf].modified
-	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-	local replaced_count = 0
-
-	for _, m in ipairs(matches) do
-		local idx = m.lnum
-		if idx >= 1 and idx <= #lines and lines[idx] == m.text then
-			lines[idx] = m.replaced
-			replaced_count = replaced_count + #m.submatches
-		end
-	end
-
-	if replaced_count > 0 then
-		vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-		if write_if_clean and not was_modified and vim.api.nvim_buf_get_name(buf) ~= "" then
-			vim.api.nvim_buf_call(buf, function()
-				vim.cmd("silent write")
-			end)
-		end
-	end
-
-	return replaced_count, nil
-end
-
---- Apply replacements to a file on disk (preserving CRLF vs LF and trailing newline).
----@param filepath string
----@param matches table[]
----@return integer replaced_count, string|nil err
-local function replace_on_disk(filepath, matches)
-	local f, open_err = io.open(filepath, "rb")
-	if not f then
-		return 0, open_err or ("Failed to open " .. filepath)
-	end
-	local raw = f:read("*a")
-	f:close()
-
-	local eol = raw:find("\r\n", 1, true) and "\r\n" or "\n"
-	local has_trailing_nl = raw:sub(-1) == "\n"
-
-	local normalized = raw:gsub("\r\n", "\n")
-	if has_trailing_nl then
-		normalized = normalized:sub(1, -2)
-	end
-
-	local lines = vim.split(normalized, "\n", { plain = true })
-	local replaced_count = 0
-
-	for _, m in ipairs(matches) do
-		local idx = m.lnum
-		if idx >= 1 and idx <= #lines and lines[idx] == m.text then
-			lines[idx] = m.replaced
-			replaced_count = replaced_count + #m.submatches
-		end
-	end
-
-	if replaced_count == 0 then
-		return 0, nil
-	end
-
-	local new_content = table.concat(lines, eol)
-	if has_trailing_nl then
-		new_content = new_content .. eol
-	end
-
-	local wf, write_err = io.open(filepath, "wb")
-	if not wf then
-		return 0, write_err or ("Failed to write " .. filepath)
-	end
-	wf:write(new_content)
-	wf:close()
-
-	return replaced_count, nil
-end
-
----@param path string
----@param cwd string|nil
----@return string
-local function resolve_path(path, cwd)
-	if vim.startswith(path, "/") then
-		return vim.fs.normalize(path)
-	end
-	local base = cwd and cwd ~= "" and cwd or vim.fn.getcwd()
-	local clean = path:gsub("^%./", "")
-	return vim.fs.normalize(base .. "/" .. clean)
-end
-
---- Execute replacements across a list of file match groups.
----@param file_groups table[]
----@param opts table { scope = "file"|"repo", source_buf = integer|nil, cwd = string|nil }
----@return table summary { replacements = integer, files = integer, errors = string[] }
-function M.execute_replacements(file_groups, opts)
-	local total_replacements = 0
-	local total_files = 0
-	local errors = {}
-
-	for _, group in ipairs(file_groups) do
-		local count = 0
-		local err = nil
-
-		if opts.scope == "file" and opts.source_buf and vim.api.nvim_buf_is_valid(opts.source_buf) then
-			count, err = replace_in_buffer(opts.source_buf, group.matches, false)
-		else
-			local abs_path = resolve_path(group.path, opts.cwd)
-			local bufnr = vim.fn.bufnr(abs_path)
-			if bufnr ~= -1 and vim.api.nvim_buf_is_loaded(bufnr) then
-				count, err = replace_in_buffer(bufnr, group.matches, true)
-			else
-				count, err = replace_on_disk(abs_path, group.matches)
-			end
-		end
-
-		if err then
-			table.insert(errors, group.path .. ": " .. err)
-		elseif count > 0 then
-			total_replacements = total_replacements + count
-			total_files = total_files + 1
-		end
-	end
-
-	return {
-		replacements = total_replacements,
-		files = total_files,
-		errors = errors,
-	}
-end
+M.execute_replacements = apply.execute_replacements
 
 return M

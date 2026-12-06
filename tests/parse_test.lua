@@ -61,4 +61,41 @@ return {
 			assert(parse.format_path_token("/repo/dir with space/a.lua", "/repo") == '"dir with space/a.lua"')
 		end,
 	},
+	{
+		name = "escape_regex and build_query_pattern handle OR, AND, quotes, and hyphens",
+		fn = function()
+			assert(parse.escape_regex("rg-lua.v1") == "rg-lua\\.v1")
+			assert(parse.escape_regex("a+b(c)[d]") == "a\\+b\\(c\\)\\[d\\]")
+
+			local pat_or, terms_or, pcre_or = parse.build_query_pattern('rg-lua "hello world"', "or")
+			assert(pat_or == "rg-lua|hello world", "got: " .. pat_or)
+			assert(vim.deep_equal(terms_or, { "rg-lua", "hello world" }))
+			assert(pcre_or == false)
+
+			local pat_and, terms_and, pcre_and = parse.build_query_pattern("alpha beta.x", "and")
+			assert(pat_and == "^(?=.*alpha)(?=.*beta\\.x).*$", "got: " .. pat_and)
+			assert(vim.deep_equal(terms_and, { "alpha", "beta.x" }))
+			assert(pcre_and == true)
+
+			-- Single term in AND mode does not need PCRE2
+			local single_pat, single_terms, single_pcre = parse.build_query_pattern("only", "and")
+			assert(single_pat == "only" and #single_terms == 1 and single_pcre == false)
+		end,
+	},
+	{
+		name = "build_common_flags strips -F in OR/AND modes and applies --max-count=1 for unique",
+		fn = function()
+			local flags, info = parse.build_common_flags({
+				flags = "-iF -w",
+				query_mode = "or",
+				unique = true,
+				scope = "repo",
+			})
+			assert(info.fixed_strings == false)
+			assert(vim.tbl_contains(flags, "-i"))
+			assert(vim.tbl_contains(flags, "-w"))
+			assert(vim.tbl_contains(flags, "--max-count=1"))
+			assert(not vim.tbl_contains(flags, "-F") and not vim.tbl_contains(flags, "--fixed-strings"))
+		end,
+	},
 }

@@ -216,14 +216,16 @@ return {
 					seen_prompt = msg
 					return 1
 				end
-				vim.api.nvim_win_set_cursor(s.win, { line2_row, 0 })
-				hit(s.buf, "n", " \\l")
+				vim.api.nvim_set_current_win(s.results_win)
+				vim.api.nvim_win_set_cursor(s.results_win, { line2_row, 0 })
+				hit(s.results_buf, "n", " \\l")
 				wait_done(s)
 				assert(seen_prompt and seen_prompt:find("make 1 replacement", 1, true))
 				assert(read_file(paths["a.lua"]):find("local alpha = 1\nlocal beta = 2\n", 1, true))
 				assert(read_file(paths["b.lua"]):find("local alpha = 3", 1, true))
 
 				-- Capture group replacement across repo
+				vim.api.nvim_set_current_win(s.win)
 				vim.bo[s.buf].modifiable = true
 				vim.api.nvim_buf_set_lines(s.buf, 3, 4, false, { "fn_([a-z]+)" })
 				vim.api.nvim_buf_set_lines(s.buf, 5, 6, false, { "method_$1" })
@@ -353,6 +355,253 @@ return {
 				wait_done(s3)
 				assert(s3.files_filter == "*.tsx")
 				rg_lua.config.prefill_filetype = prev_prefill
+			end)
+		end,
+	},
+	{
+		name = "RgSearch opens unified panel in Search mode without Replace field and supports OR, AND, Unique, and save",
+		fn = function()
+			with_repo({
+				["one.lua"] = "rg-lua alpha beta\nrg-lua alpha only\nbeta only\n",
+				["two.txt"] = "alpha and beta together\nalpha second line\n",
+			}, function(dir, paths)
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["one.lua"]))
+
+				-- :RgSearch defaults to whole repo (no filetype prefill) and Search mode
+				vim.cmd("RgSearch rg-lua")
+				local s = replace_ui.get_state()
+				wait_done(s)
+				assert(s.mode == "search")
+				assert(s.files_filter == "", "RgSearch should not prefill filetype by default")
+				assert(s.results.total_matches == 2 and s.results.total_files == 1)
+
+				-- Tab cycles Search(4) -> Filter(6) -> Paths(8) -> Flags(10) -> Target(11) -> Search(4)
+				vim.api.nvim_win_set_cursor(s.win, { 4, 0 })
+				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 6)
+				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 8)
+				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 10)
+				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 11)
+				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 4)
+
+				-- <CR> on Search input when results are fresh focuses the bottom results split (never deletes/replaces!)
+				hit(s.buf, "n", "<CR>")
+				assert(vim.api.nvim_get_current_win() == s.results_win, "Expected <CR> in Search mode to focus results split")
+
+				-- Multi-term OR mode via <leader>\a
+				vim.api.nvim_set_current_win(s.win)
+				vim.bo[s.buf].modifiable = true
+				vim.api.nvim_buf_set_lines(s.buf, 3, 4, false, { "alpha beta" })
+				hit(s.buf, "n", " \\a")
+				wait_done(s)
+				assert(s.query_mode == "or")
+				assert(s.results.total_files == 2 and s.results.total_lines == 5)
+
+				-- Multi-term line-level AND mode via <leader>\a (matches lines with BOTH alpha and beta)
+				hit(s.buf, "n", " \\a")
+				wait_done(s)
+				assert(s.query_mode == "and")
+				assert(s.results.total_files == 2 and s.results.total_lines == 2, "Expected 2 lines with both alpha and beta")
+				-- Individual terms are highlighted separately (2 submatches on "rg-lua alpha beta")
+				local first_m = s.results.files[1].matches[1]
+				assert(#first_m.submatches == 2, "Expected 2 individual term submatches, got " .. #first_m.submatches)
+
+				-- Unique files toggle via <leader>\u
+				hit(s.buf, "n", " \\a") -- back to pattern
+				wait_done(s)
+				vim.bo[s.buf].modifiable = true
+				vim.api.nvim_buf_set_lines(s.buf, 3, 4, false, { "alpha" })
+				vim.cmd("doautocmd InsertLeave")
+				wait_done(s)
+				assert(s.results.total_lines == 4)
+				hit(s.buf, "n", " \\u")
+				wait_done(s)
+				assert(s.unique == true and s.results.total_lines == 2 and s.results.total_files == 2)
+
+				-- Save results with `s` in results split
+				local save_path = dir .. "/saved_out.txt"
+				local prev_input = replace_ui._input
+				replace_ui._input = function()
+					return save_path
+				end
+				vim.api.nvim_set_current_win(s.results_win)
+				hit(s.results_buf, "n", "s")
+				replace_ui._input = prev_input
+				local saved = read_file(save_path)
+				assert(saved:find("Search: alpha", 1, true) and saved:find("Found 2 files:", 1, true))
+
+				-- :RgSearch! forces filetype prefill
+				rg_lua.close()
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["one.lua"]))
+				vim.cmd("RgSearch! alpha")
+				local s_bang = replace_ui.get_state()
+				wait_done(s_bang)
+				assert(s_bang.mode == "search" and s_bang.files_filter == "*.lua")
+				assert(s_bang.results.total_files == 1)
+			end)
+		end,
+	},
+	{
+		name = "RgFiles opens Files mode with file-level AND, OR toggle, marking, batch open, and mode promotion to Replace",
+		fn = function()
+			with_repo({
+				["both_lines.lua"] = "local alpha = 1\nlocal filler = 2\nlocal beta = 3\n",
+				["only_alpha.lua"] = "local alpha = 1\n",
+				["only_beta.lua"] = "local beta = 2\n",
+			}, function(_, paths)
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["only_alpha.lua"]))
+				local src_win = vim.api.nvim_get_current_win()
+
+				-- :RgFiles defaults to mode="files" and query_mode="and" (file-level AND across different lines!)
+				vim.cmd("RgFiles alpha beta")
+				local s = replace_ui.get_state()
+				wait_done(s)
+				assert(s.mode == "files" and s.query_mode == "and")
+				assert(
+					s.results.total_files == 1 and s.results.files[1].path:match("both_lines%.lua$"),
+					"File-level AND should match file with alpha and beta on different lines"
+				)
+
+				-- Cycle query mode: AND -> Pattern -> OR
+				hit(s.buf, "n", " \\a") -- pattern ("alpha beta" matches 0)
+				wait_done(s)
+				assert(s.query_mode == "pattern" and s.results.total_files == 0)
+
+				hit(s.buf, "n", " \\a") -- OR (matches all 3 files!)
+				wait_done(s)
+				assert(s.query_mode == "or" and s.results.total_files == 3)
+
+				-- Mark 2 files with `m` and open them with `O`
+				local file_rows = {}
+				for r, t in pairs(s.line_targets) do
+					if t.kind == "file" then
+						table.insert(file_rows, { row = r, file = t.file })
+					end
+				end
+				table.sort(file_rows, function(a, b)
+					return a.row < b.row
+				end)
+				assert(#file_rows == 3)
+
+				vim.api.nvim_set_current_win(s.results_win)
+				vim.api.nvim_win_set_cursor(s.results_win, { file_rows[1].row, 0 })
+				hit(s.results_buf, "n", "m")
+				vim.api.nvim_win_set_cursor(s.results_win, { file_rows[2].row, 0 })
+				hit(s.results_buf, "n", "m")
+				assert(s.marked_files[file_rows[1].file] == true and s.marked_files[file_rows[2].file] == true)
+
+				hit(s.results_buf, "n", "O")
+				assert(vim.api.nvim_get_current_win() == src_win)
+				local opened_buf = vim.api.nvim_buf_get_name(0)
+				assert(opened_buf:find(file_rows[1].file:gsub("^%./", ""), 1, true))
+
+				-- Switch back to results split and promote directly to Replace mode with <leader>\r
+				vim.api.nvim_set_current_win(s.results_win)
+				hit(s.results_buf, "n", " \\r")
+				wait_done(s)
+				assert(s.mode == "replace")
+				assert(vim.api.nvim_get_current_win() == s.win)
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 6, "Expected <leader>\\r to focus Replace row (6)")
+
+				-- Cycle modes with <leader>\m: replace -> search -> files
+				hit(s.buf, "n", " \\m")
+				wait_done(s)
+				assert(s.mode == "search")
+				hit(s.buf, "n", " \\m")
+				wait_done(s)
+				assert(s.mode == "files")
+			end)
+		end,
+	},
+	{
+		name = "split layout pins top form, crosses splits seamlessly, jumps on match CR, and opens fzf-lua on non-match CR or p",
+		fn = function()
+			with_repo({
+				["a.lua"] = "line one\nlocal needle = 1\n",
+				["b.lua"] = "local needle = 2\n",
+			}, function(_, paths)
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["a.lua"]))
+				local orig_win = vim.api.nvim_get_current_win()
+
+				local fzf_calls = 0
+				local fzf_items = nil
+				package.loaded["fzf-lua"] = {
+					fzf_exec = function(items)
+						fzf_calls = fzf_calls + 1
+						fzf_items = items
+					end,
+				}
+				local prev_has_ui = replace_ui._has_ui
+				replace_ui._has_ui = function()
+					return true
+				end
+
+				vim.cmd("RgSearch needle")
+				local s = replace_ui.get_state()
+				wait_done(s)
+				assert(s.results.total_files == 2)
+
+				-- Pinned top form window + separate scrollable results window with winbar status
+				assert(s.win ~= s.results_win and s.buf ~= s.results_buf)
+				assert(vim.wo[s.win].winfixheight == true)
+				assert(vim.wo[s.results_win].winbar:find("2 matches in 2 files", 1, true))
+
+				-- Seamless j from Target row (row 11) crosses into results_win line 1, and k crosses back
+				vim.api.nvim_set_current_win(s.win)
+				vim.api.nvim_win_set_cursor(s.win, { 11, 0 })
+				hit(s.buf, "n", "j")
+				assert(vim.api.nvim_get_current_win() == s.results_win and vim.api.nvim_win_get_cursor(s.results_win)[1] == 1)
+
+				hit(s.results_buf, "n", "k")
+				assert(vim.api.nvim_get_current_win() == s.win and vim.api.nvim_win_get_cursor(s.win)[1] == 11)
+
+				-- `p` in results split opens fzf-lua with all matching files
+				vim.api.nvim_set_current_win(s.results_win)
+				hit(s.results_buf, "n", "p")
+				assert(fzf_calls == 1 and fzf_items and #fzf_items == 2, "Expected `p` in results to open fzf-lua")
+
+				-- <CR> on a blank separator line inside results_buf also opens fzf-lua
+				local blank_row = nil
+				local res_lines = vim.api.nvim_buf_get_lines(s.results_buf, 0, -1, false)
+				for i, l in ipairs(res_lines) do
+					if l == "" and not s.line_targets[i] then
+						blank_row = i
+						break
+					end
+				end
+				assert(blank_row, "Expected blank separator line in results_buf")
+				vim.api.nvim_win_set_cursor(s.results_win, { blank_row, 0 })
+				hit(s.results_buf, "n", "<CR>")
+				assert(fzf_calls == 2, "Expected <CR> on non-match result line to open fzf-lua")
+
+				-- <CR> on specific match line jumps to that exact file and line while keeping both splits open
+				local target_row = nil
+				for r, t in pairs(s.line_targets) do
+					if t.kind == "match" and t.file:match("a%.lua$") and t.lnum == 2 then
+						target_row = r
+						break
+					end
+				end
+				assert(target_row, "Expected match row for a.lua:2")
+				vim.api.nvim_win_set_cursor(s.results_win, { target_row, 0 })
+				hit(s.results_buf, "n", "<CR>")
+
+				replace_ui._has_ui = prev_has_ui
+				assert(vim.api.nvim_get_current_win() == orig_win)
+				assert(vim.api.nvim_win_is_valid(s.win) and vim.api.nvim_win_is_valid(s.results_win))
+				assert(vim.api.nvim_buf_get_name(0):match("a%.lua$"))
+				assert(vim.api.nvim_win_get_cursor(0)[1] == 2)
+
+				-- Closing the results split automatically closes the pinned top form split too
+				vim.api.nvim_win_close(s.results_win, true)
+				vim.wait(100, function()
+					return not vim.api.nvim_win_is_valid(s.win)
+				end, 10)
+				assert(not vim.api.nvim_win_is_valid(s.win), "Expected sibling form window to close automatically")
 			end)
 		end,
 	},

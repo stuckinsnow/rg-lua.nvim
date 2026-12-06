@@ -23,8 +23,16 @@ function M.setup(opts)
 	require("rg-lua.replace").setup()
 end
 
-function M.search()
-	require("rg-lua.search").search_files()
+function M.search(opts)
+	return require("rg-lua.replace").open_search(opts)
+end
+
+function M.search_file(opts)
+	return require("rg-lua.replace").open_search_file(opts)
+end
+
+function M.files(opts)
+	return require("rg-lua.replace").open_files(opts)
 end
 
 function M.replace(opts)
@@ -33,6 +41,10 @@ end
 
 function M.replace_file(opts)
 	return require("rg-lua.replace").open_file(opts)
+end
+
+function M.close()
+	require("rg-lua.replace").close()
 end
 
 function M.close_replace()

@@ -4,49 +4,103 @@ local engine = require("rg-lua.replace.engine")
 local parse = require("rg-lua.replace.parse")
 local render = require("rg-lua.replace.render")
 
--- Overridable confirm hook (for testing / non-fzf fallback)
+-- Overridable hooks (for testing / non-fzf fallback)
 M._confirm = function(msg, choices, default)
 	return vim.fn.confirm(msg, choices, default)
+end
+
+M._input = function(prompt, default)
+	return vim.fn.input(prompt, default or "")
 end
 
 function M.is_normal_window(win)
 	return win and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_config(win).relative == ""
 end
 
+local function is_panel_win(state, win)
+	return win == state.win or win == state.results_win
+end
+
+local function focus_target_window(state)
+	local rg_lua = require("rg-lua")
+	if rg_lua.config.use_main_buffer then
+		return
+	end
+	local target_win = nil
+	if M.is_normal_window(state.source_win) and not is_panel_win(state, state.source_win) then
+		target_win = state.source_win
+	else
+		for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+			if not is_panel_win(state, w) and M.is_normal_window(w) then
+				target_win = w
+				break
+			end
+		end
+	end
+	if target_win then
+		vim.api.nvim_set_current_win(target_win)
+	else
+		vim.cmd("leftabove vertical split")
+	end
+end
+
+function M.focus_results(state, row)
+	if not state.results_win or not vim.api.nvim_win_is_valid(state.results_win) then
+		return
+	end
+	vim.api.nvim_set_current_win(state.results_win)
+	if state.results_buf and vim.api.nvim_buf_is_valid(state.results_buf) then
+		local max_row = math.max(1, vim.api.nvim_buf_line_count(state.results_buf))
+		local target = math.max(1, math.min(row or render.first_result_row(state) or 1, max_row))
+		vim.api.nvim_win_set_cursor(state.results_win, { target, 0 })
+	end
+end
+
+function M.focus_form(state, row, start_insert)
+	if not state.win or not vim.api.nvim_win_is_valid(state.win) then
+		return
+	end
+	vim.api.nvim_set_current_win(state.win)
+	local target = row or render.ROW_SEARCH
+	local max_row = math.max(1, vim.api.nvim_buf_line_count(state.buf))
+	target = math.max(1, math.min(target, max_row))
+	local line_text = vim.api.nvim_buf_get_lines(state.buf, target - 1, target, false)[1] or ""
+	vim.api.nvim_win_set_cursor(state.win, { target, start_insert and #line_text or 0 })
+	vim.fn.winrestview({ topline = 1 })
+	render.sync_modifiable(state)
+	if start_insert and #vim.api.nvim_list_uis() > 0 then
+		vim.cmd("startinsert!")
+	end
+end
+
+local function resolve_file_path(path, cwd)
+	if vim.startswith(path, "/") then
+		return vim.fs.normalize(path)
+	end
+	if vim.fn.filereadable(path) == 1 then
+		return path
+	end
+	local base = cwd and cwd ~= "" and cwd or vim.fn.getcwd()
+	local clean = path:gsub("^%./", "")
+	return vim.fs.normalize(base .. "/" .. clean)
+end
+
 function M.jump_to_target(state, target)
-	if not target then
+	if not target or (target.kind ~= "file" and target.kind ~= "match") then
 		return
 	end
 
-	local rg_lua = require("rg-lua")
-	local target_win = nil
-
-	if not rg_lua.config.use_main_buffer then
-		if M.is_normal_window(state.source_win) and state.source_win ~= state.win then
-			target_win = state.source_win
-		else
-			for _, w in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
-				if w ~= state.win and M.is_normal_window(w) then
-					target_win = w
-					break
-				end
-			end
-		end
-		if target_win then
-			vim.api.nvim_set_current_win(target_win)
-		else
-			vim.cmd("leftabove vertical split")
-		end
-	end
+	focus_target_window(state)
 
 	if state.scope == "file" and state.source_buf and vim.api.nvim_buf_is_valid(state.source_buf) then
 		vim.api.nvim_win_set_buf(0, state.source_buf)
 	else
-		if vim.fn.filereadable(target.file) == 0 then
+		local filepath = resolve_file_path(target.file, state.cwd)
+		if vim.fn.filereadable(filepath) == 0 then
 			vim.notify("File not readable: " .. target.file, vim.log.levels.ERROR)
 			return
 		end
-		vim.cmd("edit " .. vim.fn.fnameescape(target.file))
+		vim.cmd("edit " .. vim.fn.fnameescape(filepath))
 	end
 
 	local line_count = vim.api.nvim_buf_line_count(0)
@@ -56,6 +110,57 @@ function M.jump_to_target(state, target)
 	col = math.max(0, math.min(col, math.max(0, #line_text - 1)))
 	vim.api.nvim_win_set_cursor(0, { lnum, col })
 	vim.cmd("normal! zvzz")
+end
+
+--- Open one or more files (first in source window at its first match, rest via :badd).
+---@param state table
+---@param entries table[] list of { path = string, lnum = integer|nil, col = integer|nil }
+function M.open_files(state, entries)
+	if not entries or #entries == 0 then
+		return
+	end
+
+	focus_target_window(state)
+
+	local opened = 0
+	for _, entry in ipairs(entries) do
+		local filepath = resolve_file_path(entry.path, state.cwd)
+		if vim.fn.filereadable(filepath) == 0 then
+			vim.notify("File not readable: " .. entry.path, vim.log.levels.ERROR)
+		else
+			opened = opened + 1
+			if opened == 1 then
+				vim.cmd("edit " .. vim.fn.fnameescape(filepath))
+				local line_count = vim.api.nvim_buf_line_count(0)
+				local lnum = math.max(1, math.min(entry.lnum or 1, line_count))
+				local col = entry.col or 0
+				local line_text = vim.api.nvim_buf_get_lines(0, lnum - 1, lnum, false)[1] or ""
+				col = math.max(0, math.min(col, math.max(0, #line_text - 1)))
+				vim.api.nvim_win_set_cursor(0, { lnum, col })
+				vim.cmd("normal! zvzz")
+
+				if state.search and state.search ~= "" then
+					local _, terms = parse.build_query_pattern(state.search, state.query_mode)
+					if #terms > 0 then
+						local escaped = {}
+						for _, t in ipairs(terms) do
+							table.insert(escaped, vim.fn.escape(t, "\\/"))
+						end
+						vim.fn.setreg("/", "\\V" .. table.concat(escaped, "\\|"))
+					else
+						vim.fn.setreg("/", state.search)
+					end
+					vim.opt.hlsearch = true
+				end
+			else
+				vim.cmd("badd " .. vim.fn.fnameescape(filepath))
+			end
+		end
+	end
+
+	if opened > 1 then
+		vim.notify(string.format("Opened %d files (use :ls to see buffers)", opened), vim.log.levels.INFO)
+	end
 end
 
 local function count_replacements(file_groups)
@@ -157,6 +262,14 @@ end
 --- - Otherwise (or force_all): replaces all matches
 function M.trigger_contextual_replace(state, force_all, run_search)
 	render.read_inputs(state)
+	if state.mode ~= nil and state.mode ~= "replace" then
+		vim.notify("Switch to Replace mode (<leader>\\m or <leader>\\r) to apply replacements", vim.log.levels.INFO)
+		return
+	end
+	if state.query_mode == "and" then
+		vim.notify("AND mode matches whole lines — switch query mode (<leader>\\a) to Pattern or OR to replace", vim.log.levels.WARN)
+		return
+	end
 	if state.is_searching then
 		vim.notify("Search is still running, please wait...", vim.log.levels.WARN)
 		return
@@ -175,8 +288,11 @@ function M.trigger_contextual_replace(state, force_all, run_search)
 		return
 	end
 
-	local row = vim.api.nvim_win_get_cursor(0)[1]
-	local target = state.line_targets[row]
+	local target = nil
+	if vim.api.nvim_get_current_win() == state.results_win then
+		local row = vim.api.nvim_win_get_cursor(state.results_win)[1]
+		target = state.line_targets[row]
+	end
 
 	if target and target.kind == "match" and target.match then
 		local single_group = {
@@ -254,8 +370,11 @@ function M.trigger_contextual_replace(state, force_all, run_search)
 	M.confirm_and_replace(state, state.results.files, all_ctx, run_search)
 end
 
-local function maybe_prefill_filetype(state)
+function M.maybe_prefill_filetype(state)
 	if state.files_filter and state.files_filter ~= "" then
+		return
+	end
+	if state.mode == "search" or state.mode == "files" then
 		return
 	end
 	local rg_lua = require("rg-lua")
@@ -270,8 +389,54 @@ local function maybe_prefill_filetype(state)
 	end
 end
 
+--- Switch panel mode between "search", "files", and "replace".
+function M.set_mode(state, new_mode, run_search, opts)
+	opts = opts or {}
+	render.read_inputs(state)
+	if state.mode == new_mode then
+		return
+	end
+	state.mode = new_mode
+	state.last_banner = nil
+	render.render_header(state)
+	if opts.focus_replace and new_mode == "replace" then
+		M.focus_form(state, render.ROW_REPLACE, opts.start_insert)
+	end
+	run_search(state)
+end
+
+function M.cycle_mode(state, run_search)
+	local next_map = {
+		search = "files",
+		files = "replace",
+		replace = "search",
+	}
+	local next_mode = next_map[state.mode or "replace"] or "search"
+	M.set_mode(state, next_mode, run_search)
+end
+
+function M.cycle_query_mode(state, run_search)
+	render.read_inputs(state)
+	local next_map = {
+		pattern = "or",
+		["or"] = "and",
+		["and"] = "pattern",
+	}
+	state.query_mode = next_map[state.query_mode or "pattern"] or "or"
+	state.last_banner = nil
+	render.render_header(state)
+	run_search(state)
+end
+
+function M.toggle_unique(state, run_search)
+	render.read_inputs(state)
+	state.unique = not state.unique
+	state.last_banner = nil
+	render.render_header(state)
+	run_search(state)
+end
+
 function M.toggle_scope(state, run_search)
-	local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
 	if state.scope == "repo" then
 		if
 			(not state.source_buf or not vim.api.nvim_buf_is_valid(state.source_buf))
@@ -283,210 +448,26 @@ function M.toggle_scope(state, run_search)
 		state.scope = "file"
 	else
 		state.scope = "repo"
-		maybe_prefill_filetype(state)
+		M.maybe_prefill_filetype(state)
 	end
 
 	state.last_banner = nil
-	render.render_header(state, old_sep)
+	render.render_header(state)
 	run_search(state)
-end
-
-local function set_file_target(state, abs_path, bufnr, run_search)
-	local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
-	state.scope = "file"
-	state.source_file = abs_path
-	if bufnr and vim.api.nvim_buf_is_valid(bufnr) and vim.api.nvim_buf_is_loaded(bufnr) then
-		state.source_buf = bufnr
-	else
-		local existing = vim.fn.bufnr(abs_path)
-		state.source_buf = (existing ~= -1 and vim.api.nvim_buf_is_loaded(existing)) and existing or nil
-	end
-	state.last_banner = nil
-	render.render_header(state, old_sep)
-	run_search(state)
-end
-
-local function set_multi_file_targets(state, paths, run_search)
-	local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
-	local tokens = {}
-	local seen = {}
-	for _, p in ipairs(paths) do
-		if p and p ~= "" then
-			local tok = parse.format_path_token(p, state.cwd)
-			if not seen[tok] then
-				seen[tok] = true
-				table.insert(tokens, tok)
-			end
-		end
-	end
-	if #tokens == 0 then
-		vim.notify("No valid file paths selected", vim.log.levels.WARN)
-		return
-	end
-	state.scope = "repo"
-	state.paths = table.concat(tokens, " ")
-	state.last_banner = nil
-	render.render_header(state, old_sep)
-	run_search(state)
-end
-
-function M.change_target(state, run_search)
-	render.read_inputs(state)
-	local ok, fzf = pcall(require, "fzf-lua")
-
-	local function pick_repo_file()
-		if ok then
-			fzf.fzf_exec("rg --files", {
-				prompt = "Target Files> ",
-				cwd = state.cwd,
-				fzf_opts = {
-					["--multi"] = true,
-					["--header"] = ":: <tab> to select multiple",
-				},
-				preview = "bat --style=numbers --color=always --line-range=:100 {1} 2>/dev/null || cat {1} 2>/dev/null",
-				actions = {
-					["default"] = function(selected)
-						if not selected or #selected == 0 then
-							return
-						end
-						if #selected == 1 then
-							local rel = selected[1]
-							local abs = vim.startswith(rel, "/") and vim.fs.normalize(rel)
-								or vim.fs.normalize(state.cwd .. "/" .. rel)
-							set_file_target(state, abs, nil, run_search)
-						else
-							local paths = {}
-							for _, rel in ipairs(selected) do
-								local abs = vim.startswith(rel, "/") and vim.fs.normalize(rel)
-									or vim.fs.normalize(state.cwd .. "/" .. rel)
-								table.insert(paths, abs)
-							end
-							set_multi_file_targets(state, paths, run_search)
-						end
-					end,
-				},
-			})
-		else
-			local path = vim.fn.input("Target file: ", "", "file")
-			if path and path ~= "" then
-				local abs = vim.startswith(path, "/") and vim.fs.normalize(path)
-					or vim.fs.normalize(state.cwd .. "/" .. path)
-				set_file_target(state, abs, nil, run_search)
-			end
-		end
-	end
-
-	local function pick_open_buffer()
-		local items = {}
-		local by_label = {}
-		for _, b in ipairs(vim.api.nvim_list_bufs()) do
-			if b ~= state.buf and vim.api.nvim_buf_is_valid(b) and vim.bo[b].buflisted then
-				local name = vim.api.nvim_buf_get_name(b)
-				local label = string.format("%d: %s", b, parse.short_display_path(name, state.cwd))
-				table.insert(items, label)
-				by_label[label] = { buf = b, path = name }
-			end
-		end
-		if #items == 0 then
-			vim.notify("No other open buffers", vim.log.levels.INFO)
-			return
-		end
-		if ok then
-			fzf.fzf_exec(items, {
-				prompt = "Target Buffers> ",
-				fzf_opts = {
-					["--multi"] = true,
-					["--header"] = ":: <tab> to select multiple",
-				},
-				winopts = { height = 0.35, width = 0.6 },
-				actions = {
-					["default"] = function(selected)
-						if not selected or #selected == 0 then
-							return
-						end
-						if #selected == 1 then
-							local entry = by_label[selected[1]]
-							if entry then
-								set_file_target(state, entry.path, entry.buf, run_search)
-							end
-						else
-							local paths = {}
-							for _, label in ipairs(selected) do
-								local entry = by_label[label]
-								if entry and entry.path ~= "" then
-									table.insert(paths, entry.path)
-								end
-							end
-							set_multi_file_targets(state, paths, run_search)
-						end
-					end,
-				},
-			})
-		else
-			vim.ui.select(items, { prompt = "Target Buffer:" }, function(choice)
-				local entry = choice and by_label[choice]
-				if entry then
-					set_file_target(state, entry.path, entry.buf, run_search)
-				end
-			end)
-		end
-	end
-
-	local choices = {
-		"Current File",
-		"Whole Repo",
-		"Pick File...",
-		"Open Buffers...",
-	}
-
-	local function handle_choice(pick)
-		if pick == "Current File" then
-			if state.scope ~= "file" then
-				M.toggle_scope(state, run_search)
-			end
-		elseif pick == "Whole Repo" then
-			local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
-			state.scope = "repo"
-			state.paths = ""
-			maybe_prefill_filetype(state)
-			state.last_banner = nil
-			render.render_header(state, old_sep)
-			run_search(state)
-		elseif pick == "Pick File..." then
-			pick_repo_file()
-		elseif pick == "Open Buffers..." then
-			pick_open_buffer()
-		end
-	end
-
-	if ok and #vim.api.nvim_list_uis() > 0 then
-		fzf.fzf_exec(choices, {
-			prompt = "Change Target> ",
-			winopts = { height = 0.22, width = 0.45, row = 0.4 },
-			fzf_opts = { ["--no-info"] = true },
-			actions = {
-				["default"] = function(selected)
-					if selected and selected[1] then
-						handle_choice(selected[1])
-					end
-				end,
-			},
-		})
-	else
-		vim.ui.select(choices, { prompt = "Change Target:" }, function(pick)
-			if pick then
-				handle_choice(pick)
-			end
-		end)
-	end
 end
 
 function M.move_field(state, delta, insert_mode)
+	if not state.win or not vim.api.nvim_win_is_valid(state.win) then
+		return
+	end
+	if vim.api.nvim_get_current_win() ~= state.win then
+		vim.api.nvim_set_current_win(state.win)
+	end
 	local rows = render.input_rows(state)
 	if not insert_mode then
 		table.insert(rows, render.target_row(state))
 	end
-	local cur_row = vim.api.nvim_win_get_cursor(0)[1]
+	local cur_row = vim.api.nvim_win_get_cursor(state.win)[1]
 	local idx = nil
 	for i, r in ipairs(rows) do
 		if r == cur_row then

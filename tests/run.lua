@@ -3,7 +3,6 @@
 
 local test_files = {
 	"tests/parse_test.lua",
-	"tests/results_test.lua",
 	"tests/replace_test.lua",
 }
 

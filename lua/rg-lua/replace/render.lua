@@ -1,12 +1,10 @@
 local M = {}
 
 local parse = require("rg-lua.replace.parse")
+local render_results = require("rg-lua.replace.render_results")
 
 local NS_UI = vim.api.nvim_create_namespace("rg_lua_replace_ui")
 local NS_RESULTS = vim.api.nvim_create_namespace("rg_lua_replace_results")
-local NS_SEP = vim.api.nvim_create_namespace("rg_lua_replace_sep")
-
-local MAX_DISPLAY_LINES = 400
 
 M.ROW_SEARCH = 4
 M.ROW_REPLACE = 6
@@ -30,6 +28,7 @@ function M.setup_highlights()
 		RgReplaceFileIcon = { link = "Special", default = true },
 		RgReplaceFilePath = { link = "Directory", default = true },
 		RgReplaceFileCount = { link = "Comment", default = true },
+		RgReplaceMark = { link = "DiagnosticOk", default = true },
 		RgReplaceLineNr = { link = "LineNr", default = true },
 		RgReplaceGutter = { link = "WinSeparator", default = true },
 		RgReplaceMatch = { link = "Search", default = true },
@@ -52,41 +51,50 @@ function M.get_win_width(win)
 	return 60
 end
 
-function M.field_defs(state)
-	if state.scope == "repo" then
-		return {
-			{ key = "search", row = 4, label = "Search", placeholder = "type search pattern (Esc to search)..." },
-			{ key = "replace", row = 6, label = "Replace", placeholder = "replacement text (empty = search only)..." },
-			{
-				key = "files_filter",
-				row = 8,
-				label = "Filetype / Files Filter",
-				placeholder = "e.g. *.tsx, .lua, lua, !*test*...",
-			},
-			{
-				key = "paths",
-				row = 10,
-				label = "Paths",
-				placeholder = "dirs or files e.g. lua/ src/app.lua (empty = whole repo)...",
-			},
-			{
-				key = "flags",
-				row = 12,
-				label = "Flags",
-				placeholder = "rg flags e.g. -i (ignore case), -F (fixed), -w, --hidden...",
-			},
-		}
+local function search_placeholder(state)
+	if state.query_mode == "or" then
+		return "space-separated terms — match ANY (Esc to search)..."
+	elseif state.query_mode == "and" then
+		if state.mode == "files" then
+			return "space-separated terms — files with ALL terms (Esc to search)..."
+		end
+		return "space-separated terms — match ALL on line (Esc to search)..."
 	end
-	return {
-		{ key = "search", row = 4, label = "Search", placeholder = "type search pattern (Esc to search)..." },
-		{ key = "replace", row = 6, label = "Replace", placeholder = "replacement text (empty = search only)..." },
-		{
-			key = "flags",
-			row = 8,
-			label = "Flags",
-			placeholder = "rg flags e.g. -i (ignore case), -F (fixed), -w...",
-		},
-	}
+	local info = parse.parse_flags_info(state.flags)
+	if info.fixed_strings then
+		return "literal text (Esc to search)..."
+	end
+	return "type search pattern (Esc to search)..."
+end
+
+function M.field_defs(state)
+	local defs = {}
+	local row = 4
+	local function add(key, label, placeholder)
+		table.insert(defs, {
+			key = key,
+			row = row,
+			label = label,
+			placeholder = placeholder,
+		})
+		row = row + 2
+	end
+
+	add("search", "Search", search_placeholder(state))
+
+	if state.mode == nil or state.mode == "replace" then
+		add("replace", "Replace", "replacement text (empty = search only)...")
+	end
+
+	if state.scope == "repo" then
+		add("files_filter", "Filetype / Files Filter", "e.g. *.tsx, .lua, lua, !*test*...")
+		add("paths", "Paths", "dirs or files e.g. lua/ src/app.lua (empty = whole repo)...")
+		add("flags", "Flags", "rg flags e.g. -i (ignore case), -F (fixed), -w, --hidden...")
+	else
+		add("flags", "Flags", "rg flags e.g. -i (ignore case), -F (fixed), -w...")
+	end
+
+	return defs
 end
 
 function M.input_rows(state)
@@ -106,14 +114,21 @@ function M.is_input_row(state, row)
 	return false
 end
 
--- 1-based row index of the Target selector line (always shown right above the status divider)
+-- 1-based row index of the Target selector line (last line of the pinned form window)
 function M.target_row(state)
-	return state.scope == "repo" and 13 or 9
+	local defs = M.field_defs(state)
+	return defs[#defs].row + 1
 end
 
--- 0-based row index of the status divider line
-function M.sep_row_0(state)
-	return state.scope == "repo" and 13 or 9
+-- 1-based row index of the first jumpable result line in results_buf (or nil if none)
+function M.first_result_row(state)
+	local best = nil
+	for r, t in pairs(state.line_targets or {}) do
+		if (t.kind == "file" or t.kind == "match") and (not best or r < best) then
+			best = r
+		end
+	end
+	return best
 end
 
 function M.sync_modifiable(state)
@@ -125,27 +140,6 @@ function M.sync_modifiable(state)
 	end
 	local row = vim.api.nvim_win_get_cursor(state.win)[1]
 	vim.bo[state.buf].modifiable = M.is_input_row(state, row)
-end
-
-function M.get_sep_row(state)
-	if not state.sep_mark or not vim.api.nvim_buf_is_valid(state.buf) then
-		return nil
-	end
-	local pos = vim.api.nvim_buf_get_extmark_by_id(state.buf, NS_SEP, state.sep_mark, {})
-	if pos and #pos >= 1 then
-		return pos[1]
-	end
-	return nil
-end
-
-function M.set_sep_mark(state, row)
-	if not vim.api.nvim_buf_is_valid(state.buf) then
-		return
-	end
-	vim.api.nvim_buf_clear_namespace(state.buf, NS_SEP, 0, -1)
-	state.sep_mark = vim.api.nvim_buf_set_extmark(state.buf, NS_SEP, row, 0, {
-		right_gravity = true,
-	})
 end
 
 --- Build the header + label + input lines and their highlight spans.
@@ -168,11 +162,17 @@ local function build_header_section(state, width)
 		table.insert(lines, table.concat(parts))
 	end
 
-	-- Line 1: Title + scope badge + active mode pills (derived live from Flags)
+	-- Line 1: Title + scope badge + active mode pills (derived live from Flags & query_mode)
 	local flag_info = parse.parse_flags_info(state.flags)
+	local title = "Search & Replace"
+	if state.mode == "search" then
+		title = "Search"
+	elseif state.mode == "files" then
+		title = "Files"
+	end
 	local top_chunks = {
 		{ "◆ ", "RgReplaceLabelIcon" },
-		{ "Search & Replace", "RgReplaceTitle" },
+		{ title, "RgReplaceTitle" },
 		{ "  ", nil },
 	}
 	if state.scope == "file" then
@@ -182,15 +182,22 @@ local function build_header_section(state, width)
 		table.insert(top_chunks, { " ● REPO ", "RgReplaceBadgeRepo" })
 	end
 	table.insert(top_chunks, { "  ", nil })
+
+	local q_label = parse.format_query_mode_label(state.query_mode, flag_info.fixed_strings)
+	local q_active = (state.query_mode == "or" or state.query_mode == "and" or flag_info.fixed_strings)
 	table.insert(top_chunks, {
-		flag_info.fixed_strings and "[Fixed]" or "[Regex]",
-		flag_info.fixed_strings and "RgReplaceBadgeActive" or "RgReplaceBadgeDim",
+		"[" .. q_label .. "]",
+		q_active and "RgReplaceBadgeActive" or "RgReplaceBadgeDim",
 	})
 	table.insert(top_chunks, { " ", nil })
 	table.insert(top_chunks, {
 		"[" .. parse.format_case_label(flag_info.case_mode) .. "]",
 		flag_info.case_mode ~= "smart" and "RgReplaceBadgeActive" or "RgReplaceBadgeDim",
 	})
+	if state.unique and state.mode ~= "files" then
+		table.insert(top_chunks, { " ", nil })
+		table.insert(top_chunks, { "[Unique]", "RgReplaceBadgeActive" })
+	end
 	if flag_info.word then
 		table.insert(top_chunks, { " ", nil })
 		table.insert(top_chunks, { "[Word]", "RgReplaceBadgeActive" })
@@ -206,7 +213,7 @@ local function build_header_section(state, width)
 	add_chunked_line(top_chunks)
 
 	-- Line 2: Rule
-	add_chunked_line({ { string.rep("─", math.max(10, width - 3)), "RgReplaceSeparator" } })
+	add_chunked_line({ { string.rep("─", math.max(10, width - 2)), "RgReplaceSeparator" } })
 
 	-- Labeled input fields
 	for _, f in ipairs(M.field_defs(state)) do
@@ -272,27 +279,30 @@ function M.render_input_decorations(state, header_hls)
 	end
 end
 
---- Rewrite the header/label/input section cleanly.
-function M.render_header(state, replace_range_end)
+--- Rewrite the pinned header/form buffer cleanly and fit the form window height.
+function M.render_header(state)
 	if not vim.api.nvim_buf_is_valid(state.buf) then
 		return
 	end
 	local buf = state.buf
 	local width = M.get_win_width(state.win)
 	local header_lines, header_hls = build_header_section(state, width)
-	local end_row = replace_range_end or M.sep_row_0(state)
 
 	state.is_rendering = true
 	local was_mod = vim.bo[buf].modifiable
 	vim.bo[buf].modifiable = true
 
-	local cur_total = vim.api.nvim_buf_line_count(buf)
-	if end_row > cur_total then
-		end_row = cur_total
-	end
-	vim.api.nvim_buf_set_lines(buf, 0, end_row, false, header_lines)
-	M.set_sep_mark(state, #header_lines)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, header_lines)
 	M.render_input_decorations(state, header_hls)
+
+	if vim.api.nvim_win_is_valid(state.win) then
+		local desired_height = math.min(#header_lines, math.max(3, vim.o.lines - 6))
+		pcall(vim.api.nvim_win_set_height, state.win, desired_height)
+		local cur = vim.api.nvim_win_get_cursor(state.win)
+		if cur[1] > #header_lines then
+			vim.api.nvim_win_set_cursor(state.win, { #header_lines, 0 })
+		end
+	end
 
 	vim.bo[buf].modifiable = was_mod
 	state.last_render_tick = vim.api.nvim_buf_get_changedtick(buf)
@@ -301,253 +311,137 @@ function M.render_header(state, replace_range_end)
 	M.sync_modifiable(state)
 end
 
-local function build_status_line(state, width)
+local function count_marked_files(state)
+	local n = 0
+	for _, v in pairs(state.marked_files or {}) do
+		if v then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+local function build_status(state)
 	local text
 	local hl = "RgReplaceStatus"
+	local res = state.results
+	local has_results = res and (res.total_files > 0 or res.total_matches > 0)
 
 	if state.last_error then
-		text = " ✕ " .. state.last_error .. " "
+		text = "✕ " .. state.last_error
 		hl = "RgReplaceStatusError"
 	elseif state.is_searching then
-		text = " ⠋ Searching... "
+		text = "⠋ Searching..."
 		hl = "RgReplaceStatus"
 	elseif state.last_banner then
-		text = " ✓ " .. state.last_banner .. " "
+		text = "✓ " .. state.last_banner
 		hl = "RgReplaceStatusOk"
 	elseif state.search == "" then
-		text = " Ready "
-		hl = "RgReplaceBadgeDim"
-	elseif not state.results or state.results.total_matches == 0 then
-		text = " No matches found "
+		return nil, nil
+	elseif not has_results then
+		text = "No matches found"
 		hl = "RgReplaceStatusWarn"
+	elseif state.mode == "files" then
+		local file_word = res.total_files == 1 and "file" or "files"
+		local match_word = res.total_matches == 1 and "match" or "matches"
+		local marked = count_marked_files(state)
+		local marked_suffix = marked > 0 and string.format(" · %d marked", marked) or ""
+		if res.total_matches > 0 then
+			text = string.format("%d %s (%d %s)%s", res.total_files, file_word, res.total_matches, match_word, marked_suffix)
+		else
+			text = string.format("%d %s matched%s", res.total_files, file_word, marked_suffix)
+		end
+		hl = marked > 0 and "RgReplaceStatusOk" or "RgReplaceStatus"
+	elseif state.mode == "search" then
+		local match_word = res.total_matches == 1 and "match" or "matches"
+		local file_word = res.total_files == 1 and "file" or "files"
+		local suffix = state.unique and " · unique" or ""
+		text = string.format("%d %s in %d %s%s", res.total_matches, match_word, res.total_files, file_word, suffix)
+		hl = "RgReplaceStatus"
 	else
-		local r = state.results
-		local match_word = r.total_matches == 1 and "match" or "matches"
-		local file_word = r.total_files == 1 and "file" or "files"
-		if state.replace ~= "" then
-			local rep_word = r.total_matches == 1 and "replacement" or "replacements"
+		local match_word = res.total_matches == 1 and "match" or "matches"
+		local file_word = res.total_files == 1 and "file" or "files"
+		if state.query_mode == "and" then
+			text = string.format("%d %s in %d %s · AND (search only)", res.total_matches, match_word, res.total_files, file_word)
+			hl = "RgReplaceStatusWarn"
+		elseif state.replace ~= "" then
+			local rep_word = res.total_matches == 1 and "replacement" or "replacements"
 			text = string.format(
-				" %d %s in %d %s · %d %s ready ",
-				r.total_matches,
+				"%d %s in %d %s · %d %s ready",
+				res.total_matches,
 				match_word,
-				r.total_files,
+				res.total_files,
 				file_word,
-				r.total_matches,
+				res.total_matches,
 				rep_word
 			)
 			hl = "RgReplaceStatusOk"
 		else
-			text = string.format(" %d %s in %d %s ", r.total_matches, match_word, r.total_files, file_word)
+			text = string.format("%d %s in %d %s", res.total_matches, match_word, res.total_files, file_word)
 			hl = "RgReplaceStatus"
 		end
 	end
 
-	local left_rule = "──"
-	local remaining = math.max(2, width - vim.fn.strdisplaywidth(left_rule) - vim.fn.strdisplaywidth(text) - 3)
-	local right_rule = string.rep("─", remaining)
-	return left_rule, text, right_rule, hl
+	return text, hl
 end
 
---- Render the status divider and grouped results / diff preview below the input form.
+local function escape_statusline(str)
+	return (str:gsub("%%", "%%%%"))
+end
+
+--- Render the pinned status winbar and scrollable results / diff preview in the results split.
 function M.render_results(state)
-	if not vim.api.nvim_buf_is_valid(state.buf) then
+	local buf = state.results_buf
+	if not buf or not vim.api.nvim_buf_is_valid(buf) then
 		return
 	end
 
-	local buf = state.buf
-	local width = M.get_win_width(state.win)
-	local sep_row = M.sep_row_0(state)
+	local width = M.get_win_width(state.results_win or state.win)
 	local out_lines = {}
 	local highlights = {}
 	local line_targets = {}
 
-	local left_rule, status_text, right_rule, status_hl = build_status_line(state, width)
-	local divider_line = left_rule .. status_text .. right_rule
-	table.insert(out_lines, divider_line)
-	table.insert(highlights, { 0, 0, #left_rule, "RgReplaceSeparator" })
-	table.insert(highlights, { 0, #left_rule, #left_rule + #status_text, status_hl })
-	table.insert(highlights, { 0, #left_rule + #status_text, #divider_line, "RgReplaceSeparator" })
+	local status_text, status_hl = build_status(state)
+	if state.results_win and vim.api.nvim_win_is_valid(state.results_win) then
+		if status_text then
+			local bar = string.format("  %%#%s#%s%%*", status_hl, escape_statusline(status_text))
+			if state.results and state.results.total_files > 0 and not state.is_searching and not state.last_error then
+				bar = bar .. "%=%#RgReplaceHint#p: fzf-lua  %*"
+			end
+			vim.wo[state.results_win].winbar = bar
+		else
+			vim.wo[state.results_win].winbar = ""
+		end
+	end
 
 	local res = state.results
-	local show_diff = state.replace ~= ""
+	local show_diff = (state.mode == nil or state.mode == "replace")
+		and state.replace ~= ""
+		and state.query_mode ~= "and"
 
 	if state.search == "" then
-		table.insert(out_lines, "")
-		table.insert(out_lines, "Enter a search pattern above and press <Esc> to preview matches.")
-		table.insert(highlights, { 2, 0, -1, "RgReplaceHint" })
+		table.insert(out_lines, render_results.empty_hint(state))
+		table.insert(highlights, { 0, 0, -1, "RgReplaceHint" })
+	elseif not state.last_error and res and state.mode == "files" and res.total_files > 0 then
+		render_results.append_files_view(state, res, out_lines, highlights, line_targets)
 	elseif not state.last_error and res and res.total_matches > 0 then
+		render_results.append_matches_view(state, res, show_diff, out_lines, highlights, line_targets)
+	else
 		table.insert(out_lines, "")
-		local displayed_matches = 0
-		local truncated = false
-
-		for _, file_group in ipairs(res.files) do
-			if displayed_matches >= MAX_DISPLAY_LINES then
-				truncated = true
-				break
-			end
-
-			local display_path = parse.short_display_path(file_group.path, state.cwd)
-			local count_badge = string.format(
-				"  (%d %s)",
-				file_group.match_count,
-				file_group.match_count == 1 and "match" or "matches"
-			)
-			local prefix = "▸ "
-			local header_line = prefix .. display_path .. count_badge
-			local row_off = #out_lines
-			table.insert(out_lines, header_line)
-
-			table.insert(highlights, { row_off, 0, #prefix, "RgReplaceFileIcon" })
-			table.insert(highlights, { row_off, #prefix, #prefix + #display_path, "RgReplaceFilePath" })
-			table.insert(highlights, { row_off, #prefix + #display_path, #header_line, "RgReplaceFileCount" })
-
-			local first_match = file_group.matches[1]
-			line_targets[sep_row + row_off + 1] = {
-				kind = "file",
-				file = file_group.path,
-				lnum = first_match and first_match.lnum or 1,
-				file_group = file_group,
-			}
-
-			for _, m in ipairs(file_group.matches) do
-				if displayed_matches >= MAX_DISPLAY_LINES then
-					truncated = true
-					break
-				end
-				displayed_matches = displayed_matches + 1
-
-				local lnum_str = string.format("%4d ", m.lnum)
-				local gutter = "│ "
-
-				if show_diff then
-					local del_sign = "- "
-					local del_prefix = lnum_str .. gutter .. del_sign
-					local del_line = del_prefix .. m.text
-					local del_off = #out_lines
-					table.insert(out_lines, del_line)
-
-					table.insert(highlights, { del_off, 0, #lnum_str, "RgReplaceLineNr" })
-					table.insert(highlights, { del_off, #lnum_str, #lnum_str + #gutter, "RgReplaceGutter" })
-					table.insert(highlights, { del_off, #lnum_str + #gutter, #del_prefix, "RgReplaceDiffSignDelete" })
-					table.insert(highlights, { del_off, #del_prefix, #del_line, "RgReplaceDiffDelete" })
-
-					for _, sm in ipairs(m.submatches) do
-						local s = #del_prefix + sm.start
-						local e = #del_prefix + sm["end"]
-						if e > s and e <= #del_line then
-							table.insert(highlights, { del_off, s, e, "RgReplaceMatchDelete" })
-						end
-					end
-
-					line_targets[sep_row + del_off + 1] = {
-						kind = "match",
-						file = m.file,
-						lnum = m.lnum,
-						col = m.submatches[1] and m.submatches[1].start or 0,
-						match = m,
-						file_group = file_group,
-					}
-
-					local blank_lnum = string.rep(" ", #lnum_str)
-					local add_sign = "+ "
-					local add_prefix = blank_lnum .. gutter .. add_sign
-					local add_line = add_prefix .. m.replaced
-					local add_off = #out_lines
-					table.insert(out_lines, add_line)
-
-					table.insert(highlights, { add_off, #blank_lnum, #blank_lnum + #gutter, "RgReplaceGutter" })
-					table.insert(highlights, { add_off, #blank_lnum + #gutter, #add_prefix, "RgReplaceDiffSignAdd" })
-					table.insert(highlights, { add_off, #add_prefix, #add_line, "RgReplaceDiffAdd" })
-
-					for _, ns in ipairs(m.new_spans or {}) do
-						local s = #add_prefix + ns.start
-						local e = #add_prefix + ns["end"]
-						if e > s and e <= #add_line then
-							table.insert(highlights, { add_off, s, e, "RgReplaceMatchAdd" })
-						end
-					end
-
-					line_targets[sep_row + add_off + 1] = {
-						kind = "match",
-						file = m.file,
-						lnum = m.lnum,
-						col = m.submatches[1] and m.submatches[1].start or 0,
-						match = m,
-						file_group = file_group,
-					}
-				else
-					local line_prefix = lnum_str .. gutter
-					local match_line = line_prefix .. m.text
-					local m_off = #out_lines
-					table.insert(out_lines, match_line)
-
-					table.insert(highlights, { m_off, 0, #lnum_str, "RgReplaceLineNr" })
-					table.insert(highlights, { m_off, #lnum_str, #line_prefix, "RgReplaceGutter" })
-
-					for _, sm in ipairs(m.submatches) do
-						local s = #line_prefix + sm.start
-						local e = #line_prefix + sm["end"]
-						if e > s and e <= #match_line then
-							table.insert(highlights, { m_off, s, e, "RgReplaceMatch" })
-						end
-					end
-
-					line_targets[sep_row + m_off + 1] = {
-						kind = "match",
-						file = m.file,
-						lnum = m.lnum,
-						col = m.submatches[1] and m.submatches[1].start or 0,
-						match = m,
-						file_group = file_group,
-					}
-				end
-			end
-
-			table.insert(out_lines, "")
-		end
-
-		if truncated then
-			local remaining_lines = res.total_lines - displayed_matches
-			if remaining_lines > 0 then
-				local trunc_off = #out_lines
-				table.insert(
-					out_lines,
-					string.format(
-						"… and %d more matching lines (%d total replacements — refine search or press <leader>\\r)",
-						remaining_lines,
-						res.total_matches
-					)
-				)
-				table.insert(highlights, { trunc_off, 0, -1, "RgReplaceHint" })
-			end
-		end
 	end
 
 	state.line_targets = line_targets
-	state.is_rendering = true
 
-	local was_modifiable = vim.bo[buf].modifiable
 	vim.bo[buf].modifiable = true
-
-	local total_buf_lines = vim.api.nvim_buf_line_count(buf)
-	if total_buf_lines < sep_row then
-		local pad = {}
-		for _ = 1, (sep_row - total_buf_lines) do
-			table.insert(pad, "")
-		end
-		vim.api.nvim_buf_set_lines(buf, total_buf_lines, total_buf_lines, false, pad)
-	end
-
-	vim.api.nvim_buf_set_lines(buf, sep_row, -1, false, out_lines)
-	M.set_sep_mark(state, sep_row)
+	vim.api.nvim_buf_set_lines(buf, 0, -1, false, out_lines)
 
 	vim.api.nvim_buf_clear_namespace(buf, NS_RESULTS, 0, -1)
 	for _, hl in ipairs(highlights) do
-		local row = sep_row + hl[1]
+		local row = hl[1]
 		local col_start = hl[2]
 		local col_end = hl[3]
 		local hl_group = hl[4]
-		local line_str = out_lines[hl[1] + 1] or ""
+		local line_str = out_lines[row + 1] or ""
 		if col_end == -1 then
 			col_end = #line_str
 		end
@@ -559,24 +453,21 @@ function M.render_results(state)
 		end
 	end
 
-	vim.bo[buf].modifiable = was_modifiable
-	state.last_render_tick = vim.api.nvim_buf_get_changedtick(buf)
+	vim.bo[buf].modifiable = false
 	state.last_width = width
-	state.is_rendering = false
-	M.sync_modifiable(state)
 end
 
---- Read current input field values from the fixed input rows, repairing form structure if lines were added/deleted.
+--- Read current input field values from the pinned form buffer, repairing structure if lines were added/deleted.
 function M.read_inputs(state)
 	if not vim.api.nvim_buf_is_valid(state.buf) then
 		return
 	end
 	local buf = state.buf
 	local defs = M.field_defs(state)
-	local expected_sep = M.sep_row_0(state)
-	local actual_sep = M.get_sep_row(state)
+	local expected_lines = M.target_row(state)
+	local actual_lines = vim.api.nvim_buf_line_count(buf)
 
-	if actual_sep and actual_sep ~= expected_sep then
+	if actual_lines ~= expected_lines then
 		local cur_row = vim.api.nvim_win_is_valid(state.win) and vim.api.nvim_win_get_cursor(state.win)[1] or M.ROW_SEARCH
 		local closest = defs[1]
 		for _, f in ipairs(defs) do
@@ -584,15 +475,15 @@ function M.read_inputs(state)
 				closest = f
 			end
 		end
-		if actual_sep < expected_sep then
+		if actual_lines < expected_lines then
 			state[closest.key] = ""
-		elseif actual_sep > expected_sep then
-			local diff = actual_sep - expected_sep
+		elseif actual_lines > expected_lines then
+			local diff = actual_lines - expected_lines
 			local start_r = math.max(M.ROW_SEARCH, math.min(cur_row - diff, closest.row))
 			local joined = table.concat(vim.api.nvim_buf_get_lines(buf, start_r - 1, start_r + diff, false), " ")
 			state[closest.key] = joined
 		end
-		M.render_header(state, actual_sep)
+		M.render_header(state)
 		return
 	end
 

@@ -2,20 +2,47 @@ local M = {}
 
 local actions = require("rg-lua.replace.actions")
 local engine = require("rg-lua.replace.engine")
+local keymaps = require("rg-lua.replace.keymaps")
 local parse = require("rg-lua.replace.parse")
+local pickers = require("rg-lua.replace.pickers")
 local render = require("rg-lua.replace.render")
 local utils = require("rg-lua.utils")
 
 local BUFFER_NAME = "rg-replace"
+local RESULTS_BUFFER_NAME = "rg-replace-results"
 local DEBOUNCE_MS = 120
 
--- Overridable confirm hook (for testing / non-fzf fallback)
+-- Overridable hooks (for testing / non-fzf fallback)
 M._confirm = function(msg, choices, default)
 	return vim.fn.confirm(msg, choices, default)
 end
 
+M._input = function(prompt, default)
+	return vim.fn.input(prompt, default or "")
+end
+
+M._has_ui = function()
+	return #vim.api.nvim_list_uis() > 0
+end
+
 actions._confirm = function(msg, choices, default)
 	return M._confirm(msg, choices, default)
+end
+
+actions._input = function(prompt, default)
+	return M._input(prompt, default)
+end
+
+pickers._confirm = function(msg, choices, default)
+	return M._confirm(msg, choices, default)
+end
+
+pickers._input = function(prompt, default)
+	return M._input(prompt, default)
+end
+
+pickers._has_ui = function()
+	return M._has_ui()
 end
 
 -- Active singleton state (one replace side panel at a time)
@@ -73,6 +100,9 @@ local function run_search(state)
 	local seq = state.search_seq
 
 	state.active_search = engine.search({
+		mode = state.mode,
+		query_mode = state.query_mode,
+		unique = state.unique and state.mode ~= "files",
 		search = state.search,
 		replace = state.replace,
 		files_filter = state.files_filter,
@@ -91,6 +121,17 @@ local function run_search(state)
 		state.active_search = nil
 		state.last_error = err
 		state.results = res
+		if state.marked_files then
+			local kept = {}
+			if res and res.file_map then
+				for path, v in pairs(state.marked_files) do
+					if v and res.file_map[path] then
+						kept[path] = true
+					end
+				end
+			end
+			state.marked_files = kept
+		end
 		render.render_results(state)
 	end)
 end
@@ -120,16 +161,27 @@ local function schedule_search(state)
 end
 
 local function close_panel(state)
-	if not state then
+	if not state or state.is_closing then
 		return
 	end
+	state.is_closing = true
 	cancel_pending(state)
 	local rg_lua = require("rg-lua")
 	local buf = state.buf
 	local win = state.win
+	local res_buf = state.results_buf
+	local res_win = state.results_win
 
 	if active_state == state then
 		active_state = nil
+	end
+
+	-- Always close the bottom results split first
+	if res_win and vim.api.nvim_win_is_valid(res_win) then
+		pcall(vim.api.nvim_win_close, res_win, true)
+	end
+	if res_buf and vim.api.nvim_buf_is_valid(res_buf) then
+		pcall(vim.api.nvim_buf_delete, res_buf, { force = true })
 	end
 
 	if rg_lua.config.use_main_buffer then
@@ -147,206 +199,52 @@ local function close_panel(state)
 			end
 		end
 		if buf and vim.api.nvim_buf_is_valid(buf) then
-			vim.api.nvim_buf_delete(buf, { force = true })
+			pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		end
 	else
 		if win and vim.api.nvim_win_is_valid(win) then
-			vim.api.nvim_win_close(win, true)
+			pcall(vim.api.nvim_win_close, win, true)
 		end
 		if buf and vim.api.nvim_buf_is_valid(buf) then
-			vim.api.nvim_buf_delete(buf, { force = true })
+			pcall(vim.api.nvim_buf_delete, buf, { force = true })
 		end
 		if actions.is_normal_window(state.source_win) then
-			vim.api.nvim_set_current_win(state.source_win)
+			pcall(vim.api.nvim_set_current_win, state.source_win)
 		end
 	end
 end
 
-local function setup_keymaps(state)
-	local buf = state.buf
-	local function map(mode, lhs, rhs, desc)
-		vim.keymap.set(mode, lhs, rhs, {
-			buffer = buf,
-			nowait = true,
-			silent = true,
-			desc = desc,
-		})
+local function apply_panel_win_opts(state)
+	if state.is_closing then
+		return
 	end
-
-	-- Buffer-local <leader>q closes the panel without affecting <leader>q outside this buffer
-	map("n", "<leader>q", function()
-		close_panel(state)
-	end, "Close search & replace")
-
-	-- Buffer-local <leader>\ group (shows all options in which-key only when in this window)
-	local ok_wk, wk = pcall(require, "which-key")
-	if ok_wk and wk.add then
-		wk.add({
-			{ "<leader>\\", group = "RG Replace", buffer = buf },
-		})
+	if state.win and vim.api.nvim_win_is_valid(state.win) and vim.api.nvim_win_get_buf(state.win) == state.buf then
+		vim.wo[state.win].number = false
+		vim.wo[state.win].relativenumber = false
+		vim.wo[state.win].statuscolumn = ""
+		vim.wo[state.win].signcolumn = "yes:1"
+		vim.wo[state.win].foldcolumn = "0"
+		vim.wo[state.win].scrolloff = 0
+		vim.wo[state.win].cursorline = true
+		vim.wo[state.win].wrap = false
+		vim.wo[state.win].spell = false
+		vim.wo[state.win].winfixheight = true
 	end
-
-	map("n", "<leader>\\r", function()
-		actions.trigger_contextual_replace(state, true, run_search)
-	end, "Replace all matches")
-
-	map("n", "<leader>\\l", function()
-		actions.trigger_contextual_replace(state, false, run_search)
-	end, "Replace this line / file")
-
-	map("n", "<leader>\\s", function()
-		render.read_inputs(state)
-		actions.toggle_scope(state, run_search)
-	end, "Toggle scope (file / repo)")
-
-	map("n", "<leader>\\t", function()
-		actions.change_target(state, run_search)
-	end, "Change target (repo / file / buffer)")
-
-	map("n", "<leader>\\c", function()
-		render.read_inputs(state)
-		local info = parse.parse_flags_info(state.flags)
-		local case_flags = { "-i", "--ignore-case", "-s", "--case-sensitive", "-S", "--smart-case" }
-		if info.case_mode == "smart" then
-			state.flags = parse.update_flag_tokens(state.flags, "-i", case_flags)
-		elseif info.case_mode == "ignore" then
-			state.flags = parse.update_flag_tokens(state.flags, "-s", case_flags)
-		else
-			state.flags = parse.update_flag_tokens(state.flags, nil, case_flags)
-		end
-		state.last_banner = nil
-		render.render_header(state)
-		run_search(state)
-	end, "Cycle case mode")
-
-	map("n", "<leader>\\f", function()
-		render.read_inputs(state)
-		local info = parse.parse_flags_info(state.flags)
-		if info.fixed_strings then
-			state.flags = parse.update_flag_tokens(state.flags, nil, { "-F", "--fixed-strings" })
-		else
-			state.flags = parse.update_flag_tokens(state.flags, "-F", { "--no-fixed-strings" })
-		end
-		state.last_banner = nil
-		render.render_header(state)
-		run_search(state)
-	end, "Toggle fixed strings / regex")
-
-	map("n", "<leader>\\h", function()
-		render.read_inputs(state)
-		local info = parse.parse_flags_info(state.flags)
-		if info.hidden then
-			state.flags = parse.update_flag_tokens(state.flags, nil, { "--hidden", "-." })
-		else
-			state.flags = parse.update_flag_tokens(state.flags, "--hidden", { "--no-hidden" })
-		end
-		state.last_banner = nil
-		render.render_header(state)
-		run_search(state)
-	end, "Toggle hidden files")
-
-	map("n", "<leader>\\q", function()
-		close_panel(state)
-	end, "Close search & replace")
-
-	-- Field navigation
-	map("i", "<CR>", function()
-		local rows = render.input_rows(state)
-		local cur_row = vim.api.nvim_win_get_cursor(0)[1]
-		if cur_row < rows[#rows] then
-			actions.move_field(state, 1, true)
-		else
-			vim.cmd("stopinsert")
-		end
-	end, "Next input field")
-
-	map("i", "<Tab>", function()
-		actions.move_field(state, 1, true)
-	end, "Next input field")
-
-	map("i", "<S-Tab>", function()
-		actions.move_field(state, -1, true)
-	end, "Previous input field")
-
-	map("n", "<Tab>", function()
-		actions.move_field(state, 1, false)
-	end, "Next input field")
-
-	map("n", "<S-Tab>", function()
-		actions.move_field(state, -1, false)
-	end, "Previous input field")
-
-	-- <CR> in Normal mode: jump to match, change target on Target row, or replace all on input lines
-	map("n", "<CR>", function()
-		local row = vim.api.nvim_win_get_cursor(0)[1]
-		local target = state.line_targets[row]
-		if target then
-			actions.jump_to_target(state, target)
-			return
-		end
-		if row == render.target_row(state) then
-			actions.change_target(state, run_search)
-			return
-		end
-		if render.is_input_row(state, row) then
-			if state.dirty or not state.results then
-				state.dirty = false
-				render.read_inputs(state)
-				run_search(state)
-			else
-				actions.trigger_contextual_replace(state, true, run_search)
-			end
-		end
-	end, "Jump to match, change target, or replace all")
-
-	-- Results-area convenience keys (keep normal Vim editing keys intact on input lines)
-	vim.keymap.set("n", "q", function()
-		if not render.is_input_row(state, vim.api.nvim_win_get_cursor(0)[1]) then
-			vim.schedule(function()
-				close_panel(state)
-			end)
-			return ""
-		end
-		return "q"
-	end, { buffer = buf, expr = true, nowait = true, silent = true, desc = "Close from results area" })
-
-	vim.keymap.set("n", "r", function()
-		local row = vim.api.nvim_win_get_cursor(0)[1]
-		if render.is_input_row(state, row) then
-			return "r"
-		end
-		local target = state.line_targets[row]
-		if target then
-			vim.schedule(function()
-				render.read_inputs(state)
-				if target.kind == "file" and target.file_group then
-					local label = parse.short_display_path(target.file, state.cwd)
-					actions.confirm_and_replace(state, { target.file_group }, label, run_search)
-				elseif target.kind == "match" and target.match then
-					local single_group = {
-						{
-							path = target.file,
-							matches = { target.match },
-							match_count = #target.match.submatches,
-						},
-					}
-					local label = string.format("%s:%d", parse.short_display_path(target.file, state.cwd), target.lnum)
-					actions.confirm_and_replace(state, single_group, label, run_search)
-				end
-			end)
-		end
-		return ""
-	end, { buffer = buf, expr = true, nowait = true, silent = true, desc = "Replace just this line or file" })
-
-	vim.keymap.set("n", "R", function()
-		if render.is_input_row(state, vim.api.nvim_win_get_cursor(0)[1]) then
-			return "R"
-		end
-		vim.schedule(function()
-			actions.trigger_contextual_replace(state, true, run_search)
-		end)
-		return ""
-	end, { buffer = buf, expr = true, nowait = true, silent = true, desc = "Replace all matches (from results)" })
+	if
+		state.results_win
+		and vim.api.nvim_win_is_valid(state.results_win)
+		and vim.api.nvim_win_get_buf(state.results_win) == state.results_buf
+	then
+		vim.wo[state.results_win].number = false
+		vim.wo[state.results_win].relativenumber = false
+		vim.wo[state.results_win].statuscolumn = ""
+		vim.wo[state.results_win].signcolumn = "yes:1"
+		vim.wo[state.results_win].foldcolumn = "0"
+		vim.wo[state.results_win].scrolloff = 2
+		vim.wo[state.results_win].cursorline = true
+		vim.wo[state.results_win].wrap = false
+		vim.wo[state.results_win].spell = false
+	end
 end
 
 local function setup_autocmds(state)
@@ -435,7 +333,7 @@ local function setup_autocmds(state)
 	vim.api.nvim_create_autocmd("WinResized", {
 		group = group,
 		callback = function()
-			if not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(state.win) then
+			if state.is_closing or not vim.api.nvim_buf_is_valid(buf) or not vim.api.nvim_win_is_valid(state.win) then
 				return
 			end
 			if render.get_win_width(state.win) == state.last_width then
@@ -446,17 +344,69 @@ local function setup_autocmds(state)
 		end,
 	})
 
+	-- Keep panel window options clean against global statuscolumn / number WinEnter/WinLeave autocmds
+	local panel_bufs = { buf }
+	if state.results_buf and vim.api.nvim_buf_is_valid(state.results_buf) then
+		table.insert(panel_bufs, state.results_buf)
+	end
+	for _, pbuf in ipairs(panel_bufs) do
+		vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "WinLeave" }, {
+			group = group,
+			buffer = pbuf,
+			callback = function()
+				apply_panel_win_opts(state)
+				vim.schedule(function()
+					apply_panel_win_opts(state)
+				end)
+			end,
+		})
+	end
+
 	vim.api.nvim_create_autocmd("BufWipeout", {
 		group = group,
 		buffer = buf,
 		callback = function()
-			cancel_pending(state)
-			if active_state == state then
-				active_state = nil
-			end
 			pcall(vim.api.nvim_del_augroup_by_id, group)
+			if not state.is_closing then
+				vim.schedule(function()
+					close_panel(state)
+				end)
+			end
 		end,
 	})
+
+	if state.results_buf and vim.api.nvim_buf_is_valid(state.results_buf) then
+		-- Keep panel window options clean against global statuscolumn / number WinEnter/WinLeave autocmds
+	local panel_bufs = { buf }
+	if state.results_buf and vim.api.nvim_buf_is_valid(state.results_buf) then
+		table.insert(panel_bufs, state.results_buf)
+	end
+	for _, pbuf in ipairs(panel_bufs) do
+		vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter", "WinLeave" }, {
+			group = group,
+			buffer = pbuf,
+			callback = function()
+				apply_panel_win_opts(state)
+				vim.schedule(function()
+					apply_panel_win_opts(state)
+				end)
+			end,
+		})
+	end
+
+	vim.api.nvim_create_autocmd("BufWipeout", {
+			group = group,
+			buffer = state.results_buf,
+			callback = function()
+				pcall(vim.api.nvim_del_augroup_by_id, group)
+				if not state.is_closing then
+					vim.schedule(function()
+						close_panel(state)
+					end)
+				end
+			end,
+		})
+	end
 end
 
 --- Open (or reopen) the Search & Replace side panel.
@@ -473,7 +423,7 @@ function M.open(opts)
 	local source_file = vim.api.nvim_buf_get_name(cur_buf)
 	local source_win = cur_win
 
-	if active_state and cur_buf == active_state.buf then
+	if active_state and (cur_buf == active_state.buf or cur_buf == active_state.results_buf) then
 		source_buf = active_state.source_buf
 		source_file = active_state.source_file
 		source_win = active_state.source_win
@@ -483,27 +433,35 @@ function M.open(opts)
 		close_panel(active_state)
 	end
 
-	local win, buf, created_source_win = utils.create_results_buffer(BUFFER_NAME, "rg-replace")
-	if created_source_win and created_source_win ~= win then
+	local win, buf, results_win, results_buf, created_source_win =
+		utils.create_split_panel(BUFFER_NAME, RESULTS_BUFFER_NAME, "rg-replace")
+	if created_source_win and created_source_win ~= win and created_source_win ~= results_win then
 		source_win = created_source_win
 	end
 
-	vim.bo[buf].buftype = "nofile"
-	vim.bo[buf].bufhidden = "wipe"
-	vim.bo[buf].swapfile = false
-	vim.bo[buf].buflisted = false
-	vim.b[buf].completion = false
-	vim.wo[win].number = false
-	vim.wo[win].relativenumber = false
-	vim.wo[win].signcolumn = "yes:2"
-	vim.wo[win].foldcolumn = "0"
-	vim.wo[win].scrolloff = 0
-	vim.wo[win].cursorline = true
-	vim.wo[win].wrap = false
-	vim.wo[win].spell = false
+	for _, b in ipairs({ buf, results_buf }) do
+		vim.bo[b].buftype = "nofile"
+		vim.bo[b].bufhidden = "wipe"
+		vim.bo[b].swapfile = false
+		vim.bo[b].buflisted = false
+		vim.b[b].completion = false
+	end
 
 	local rg_lua = require("rg-lua")
+	local mode = opts.mode
+	if mode ~= "search" and mode ~= "files" and mode ~= "replace" then
+		mode = "replace"
+	end
 	local scope = opts.scope == "file" and "file" or "repo"
+	local query_mode = opts.query_mode
+	if query_mode ~= "pattern" and query_mode ~= "or" and query_mode ~= "and" then
+		if mode == "files" and not opts.fixed_strings then
+			query_mode = "and"
+		else
+			query_mode = "pattern"
+		end
+	end
+	local unique = opts.unique == true
 	local initial_search = opts.search or ""
 	local initial_replace = opts.replace or ""
 	local initial_files_filter = opts.files_filter or opts.glob or ""
@@ -520,7 +478,11 @@ function M.open(opts)
 		else
 			local prefill_ft = opts.prefill_filetype
 			if prefill_ft == nil then
-				prefill_ft = rg_lua.config.prefill_filetype
+				if mode == "replace" then
+					prefill_ft = rg_lua.config.prefill_filetype
+				else
+					prefill_ft = false
+				end
 			end
 			if prefill_ft and source_buf and vim.api.nvim_buf_is_valid(source_buf) and vim.bo[source_buf].buftype == "" then
 				local ext = vim.fn.fnamemodify(source_file or "", ":e")
@@ -548,10 +510,15 @@ function M.open(opts)
 	local state = {
 		win = win,
 		buf = buf,
+		results_win = results_win,
+		results_buf = results_buf,
 		source_win = source_win,
 		source_buf = source_buf,
 		source_file = source_file,
 		cwd = vim.fn.getcwd(),
+		mode = mode,
+		query_mode = query_mode,
+		unique = unique,
 		scope = scope,
 		search = initial_search,
 		replace = initial_replace,
@@ -559,30 +526,43 @@ function M.open(opts)
 		paths = initial_paths,
 		flags = initial_flags,
 		results = nil,
+		marked_files = {},
 		line_targets = {},
 		cached_header_hls = {},
 		is_searching = false,
 		is_rendering = false,
+		is_closing = false,
 		dirty = false,
 		last_error = nil,
 		last_banner = nil,
 		last_render_tick = nil,
 		last_width = nil,
 		search_seq = 0,
-		sep_mark = nil,
 		debounce_timer = nil,
 		active_search = nil,
 	}
 
 	active_state = state
 
-	render.render_header(state, 0)
+	apply_panel_win_opts(state)
+	render.render_header(state)
 	render.render_results(state)
-	setup_keymaps(state)
+	keymaps.setup(state, {
+		run_search = run_search,
+		close_panel = close_panel,
+	})
 	setup_autocmds(state)
 
+	local should_start_insert = opts.start_insert
 	if initial_search ~= "" then
-		vim.api.nvim_win_set_cursor(win, { render.ROW_REPLACE, #initial_replace })
+		if mode == "replace" then
+			vim.api.nvim_win_set_cursor(win, { render.ROW_REPLACE, #initial_replace })
+		else
+			vim.api.nvim_win_set_cursor(win, { render.ROW_SEARCH, #initial_search })
+			if should_start_insert == nil then
+				should_start_insert = false
+			end
+		end
 		run_search(state)
 	else
 		vim.api.nvim_win_set_cursor(win, { render.ROW_SEARCH, 0 })
@@ -591,7 +571,7 @@ function M.open(opts)
 	vim.fn.winrestview({ topline = 1 })
 	render.sync_modifiable(state)
 
-	if opts.start_insert ~= false and #vim.api.nvim_list_uis() > 0 then
+	if should_start_insert ~= false and #vim.api.nvim_list_uis() > 0 then
 		vim.cmd("startinsert!")
 	end
 

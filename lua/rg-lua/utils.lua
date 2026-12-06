@@ -79,4 +79,23 @@ function M.create_results_buffer(prefix, filetype)
 	end
 end
 
+-- Create a vertically-stacked two-window panel (pinned top form + scrollable bottom results)
+function M.create_split_panel(form_name, results_name, filetype)
+	M.close_existing_buffer(results_name)
+	M.close_existing_buffer(form_name)
+
+	local form_win, form_buf, source_win = M.create_results_buffer(form_name, filetype)
+
+	vim.api.nvim_set_current_win(form_win)
+	vim.cmd("belowright split")
+	local results_win = vim.api.nvim_get_current_win()
+	local results_buf = vim.api.nvim_create_buf(false, true)
+	vim.api.nvim_buf_set_name(results_buf, results_name)
+	vim.bo[results_buf].filetype = filetype or "rg-replace"
+	vim.api.nvim_win_set_buf(results_win, results_buf)
+
+	vim.api.nvim_set_current_win(form_win)
+	return form_win, form_buf, results_win, results_buf, source_win
+end
+
 return M
