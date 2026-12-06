@@ -10,7 +10,6 @@ local MAX_DISPLAY_LINES = 400
 
 M.ROW_SEARCH = 4
 M.ROW_REPLACE = 6
-M.ROW_TARGET = 9
 
 function M.setup_highlights()
 	local links = {
@@ -61,8 +60,8 @@ function M.field_defs(state)
 			{
 				key = "files_filter",
 				row = 8,
-				label = "Files Filter",
-				placeholder = "filetypes or globs e.g. lua, *.ts, !*test*...",
+				label = "Filetype / Files Filter",
+				placeholder = "e.g. *.tsx, .lua, lua, !*test*...",
 			},
 			{
 				key = "paths",
@@ -107,9 +106,14 @@ function M.is_input_row(state, row)
 	return false
 end
 
+-- 1-based row index of the Target selector line (always shown right above the status divider)
+function M.target_row(state)
+	return state.scope == "repo" and 13 or 9
+end
+
 -- 0-based row index of the status divider line
 function M.sep_row_0(state)
-	return state.scope == "repo" and 12 or 9
+	return state.scope == "repo" and 13 or 9
 end
 
 function M.sync_modifiable(state)
@@ -210,14 +214,21 @@ local function build_header_section(state, width)
 		table.insert(lines, state[f.key] or "")
 	end
 
-	-- Target indicator in Current File mode
+	-- Target selector row (always visible in both File and Repo scopes; press <CR> to change)
+	local target_label
 	if state.scope == "file" then
-		add_chunked_line({
-			{ "Target ", "RgReplaceBadgeDim" },
-			{ "│ ", "RgReplaceGutter" },
-			{ parse.short_display_path(state.source_file, state.cwd), "RgReplaceFilePath" },
-		})
+		target_label = parse.short_display_path(state.source_file, state.cwd)
+	elseif state.paths and not state.paths:match("^%s*$") then
+		local count = #parse.parse_paths(state.paths)
+		target_label = count == 1 and state.paths or string.format("%d selected paths", count)
+	else
+		target_label = "Whole Repo"
 	end
+	add_chunked_line({
+		{ "Target ", "RgReplaceBadgeDim" },
+		{ "│ ", "RgReplaceGutter" },
+		{ target_label, "RgReplaceFilePath" },
+	})
 
 	return lines, hls
 end

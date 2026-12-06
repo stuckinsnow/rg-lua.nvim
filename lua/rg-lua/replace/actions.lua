@@ -254,6 +254,22 @@ function M.trigger_contextual_replace(state, force_all, run_search)
 	M.confirm_and_replace(state, state.results.files, all_ctx, run_search)
 end
 
+local function maybe_prefill_filetype(state)
+	if state.files_filter and state.files_filter ~= "" then
+		return
+	end
+	local rg_lua = require("rg-lua")
+	if not rg_lua.config.prefill_filetype then
+		return
+	end
+	if state.source_buf and vim.api.nvim_buf_is_valid(state.source_buf) and vim.bo[state.source_buf].buftype == "" then
+		local ext = vim.fn.fnamemodify(state.source_file or "", ":e")
+		if ext ~= "" then
+			state.files_filter = "*." .. ext
+		end
+	end
+end
+
 function M.toggle_scope(state, run_search)
 	local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
 	if state.scope == "repo" then
@@ -267,6 +283,7 @@ function M.toggle_scope(state, run_search)
 		state.scope = "file"
 	else
 		state.scope = "repo"
+		maybe_prefill_filetype(state)
 	end
 
 	state.last_banner = nil
@@ -416,16 +433,22 @@ function M.change_target(state, run_search)
 	end
 
 	local choices = {
+		"Current File",
 		"Whole Repo",
 		"Pick File...",
 		"Open Buffers...",
 	}
 
 	local function handle_choice(pick)
-		if pick == "Whole Repo" then
+		if pick == "Current File" then
+			if state.scope ~= "file" then
+				M.toggle_scope(state, run_search)
+			end
+		elseif pick == "Whole Repo" then
 			local old_sep = render.get_sep_row(state) or render.sep_row_0(state)
 			state.scope = "repo"
 			state.paths = ""
+			maybe_prefill_filetype(state)
 			state.last_banner = nil
 			render.render_header(state, old_sep)
 			run_search(state)
@@ -460,8 +483,8 @@ end
 
 function M.move_field(state, delta, insert_mode)
 	local rows = render.input_rows(state)
-	if not insert_mode and state.scope == "file" then
-		table.insert(rows, render.ROW_TARGET)
+	if not insert_mode then
+		table.insert(rows, render.target_row(state))
 	end
 	local cur_row = vim.api.nvim_win_get_cursor(0)[1]
 	local idx = nil

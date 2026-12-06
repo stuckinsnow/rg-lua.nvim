@@ -284,7 +284,7 @@ local function setup_keymaps(state)
 			actions.jump_to_target(state, target)
 			return
 		end
-		if state.scope == "file" and row == render.ROW_TARGET then
+		if row == render.target_row(state) then
 			actions.change_target(state, run_search)
 			return
 		end
@@ -502,10 +502,34 @@ function M.open(opts)
 	vim.wo[win].wrap = false
 	vim.wo[win].spell = false
 
+	local rg_lua = require("rg-lua")
 	local scope = opts.scope == "file" and "file" or "repo"
 	local initial_search = opts.search or ""
 	local initial_replace = opts.replace or ""
 	local initial_files_filter = opts.files_filter or opts.glob or ""
+	if initial_files_filter == "" then
+		if opts.filetype and opts.filetype ~= "" then
+			local ft = opts.filetype
+			if ft:match("^%.[^/%.]+$") then
+				initial_files_filter = "*" .. ft
+			elseif ft:find("[%*%?%[%{/%.]") then
+				initial_files_filter = ft
+			else
+				initial_files_filter = "*." .. ft
+			end
+		else
+			local prefill_ft = opts.prefill_filetype
+			if prefill_ft == nil then
+				prefill_ft = rg_lua.config.prefill_filetype
+			end
+			if prefill_ft and source_buf and vim.api.nvim_buf_is_valid(source_buf) and vim.bo[source_buf].buftype == "" then
+				local ext = vim.fn.fnamemodify(source_file or "", ":e")
+				if ext ~= "" then
+					initial_files_filter = "*." .. ext
+				end
+			end
+		end
+	end
 	local initial_paths = opts.paths or ""
 
 	local initial_flags = opts.flags or ""

@@ -91,9 +91,11 @@ return {
 				hit(s.buf, "n", "<Tab>")
 				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 12)
 				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 13, "Expected Tab to land on Target row (13) in repo scope")
+				hit(s.buf, "n", "<Tab>")
 				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 4)
 				hit(s.buf, "n", "<S-Tab>")
-				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 12)
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 13)
 
 				hit(s.buf, "n", " \\s")
 				assert(s.scope == "file")
@@ -146,7 +148,7 @@ return {
 				["sub_b/two.lua"] = "Hello sub_b\n",
 			}, function(_, paths)
 				vim.cmd("edit " .. vim.fn.fnameescape(paths["sub_a/one.lua"]))
-				local s = rg_lua.replace({ search = "Hello", start_insert = false })
+				local s = rg_lua.replace({ search = "Hello", prefill_filetype = false, start_insert = false })
 				wait_done(s)
 				assert(s.results.total_matches == 3, "Smart-case expected 3")
 
@@ -297,6 +299,15 @@ return {
 				wait_done(s)
 				assert(s.scope == "repo" and s.results.total_matches == 2)
 
+				-- <CR> on Target row in repo scope (line 13) can switch back to Current File
+				vim.ui.select = function(_, _, cb)
+					cb("Current File")
+				end
+				vim.api.nvim_win_set_cursor(s.win, { 13, 0 })
+				hit(s.buf, "n", "<CR>")
+				wait_done(s)
+				assert(s.scope == "file" and s.results.total_matches == 1)
+
 				-- Buffer-local isolation: <leader>q and <leader>\r do not leak to source buffer
 				local leaked_q = vim.api.nvim_buf_call(src_buf, function()
 					return vim.fn.maparg(" q", "n", false, true)
@@ -308,6 +319,40 @@ return {
 
 				hit(s.buf, "n", " q")
 				assert(replace_ui.get_state() == nil)
+			end)
+		end,
+	},
+	{
+		name = "prefill_filetype and filetype option prefill Files Filter with current extension",
+		fn = function()
+			with_repo({
+				["App.tsx"] = "const token = 1\n",
+				["util.ts"] = "const token = 2\n",
+			}, function(_, paths)
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["App.tsx"]))
+
+				-- Per-call prefill_filetype = true prefills *.tsx and filters out util.ts
+				local s = rg_lua.replace({ search = "token", prefill_filetype = true, start_insert = false })
+				wait_done(s)
+				assert(s.files_filter == "*.tsx", "Expected *.tsx, got: " .. tostring(s.files_filter))
+				assert(s.results.total_files == 1 and s.results.total_matches == 1)
+
+				-- Explicit filetype = ".ts" normalizes to *.ts
+				local s2 = rg_lua.replace({ search = "token", filetype = ".ts", start_insert = false })
+				wait_done(s2)
+				assert(s2.files_filter == "*.ts", "Expected *.ts, got: " .. tostring(s2.files_filter))
+				assert(s2.results.total_files == 1 and s2.results.total_matches == 1)
+
+				-- Global config prefill_filetype = true applies to :RgReplace
+				local prev_prefill = rg_lua.config.prefill_filetype
+				rg_lua.config.prefill_filetype = true
+				rg_lua.close_replace()
+				vim.cmd("edit " .. vim.fn.fnameescape(paths["App.tsx"]))
+				vim.cmd("RgReplace token")
+				local s3 = replace_ui.get_state()
+				wait_done(s3)
+				assert(s3.files_filter == "*.tsx")
+				rg_lua.config.prefill_filetype = prev_prefill
 			end)
 		end,
 	},

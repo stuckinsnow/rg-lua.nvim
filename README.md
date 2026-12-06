@@ -1,25 +1,28 @@
 # rg-lua
 
-A Neovim plugin for searching files with ripgrep and displaying results in a clean, grouped format.
+A Neovim plugin for searching and replacing across files with ripgrep, featuring grouped search results and an interactive Search & Replace panel.
 
 https://github.com/user-attachments/assets/09c99d28-3cfe-48dc-96c3-9bf5bd6bf17e
 
 ## Features
 
-- 🔍 Interactive search with ripgrep
-- 🔀 AND/OR search modes for multiple terms
-- 📋 Unique file filtering options
-- 📝 Clean grouped results by file with syntax highlighting
-- 📁 File picker integration with fzf-lua
-- 💾 Save results to markdown files
-- ⚡ Fast async search with animated loading spinner
-- 🎨 Search term highlighting in results
+- Interactive multi-term search with ripgrep (`:RgSearch`)
+- AND/OR search modes and unique-file filtering
+- Jump directly to matches from the results buffer (`<CR>`) or pick files with `fzf-lua`
+- Interactive Search & Replace panel (`:RgReplace`, `:RgReplaceFile`) with live inline diff previews
+- Supports regex capture groups (`$1`, `${name}`), fixed strings, case modes, file/type filters, custom paths, and arbitrary `rg` flags
+- Smart target switching (whole repo, current file, or multi-selected files/open buffers)
+- Automatic filetype filter prefill based on the current file's extension
+- Fast async search with animated loading spinner
+- Save search results to a `.txt` file
 
 ## Requirements
 
-- Neovim 0.9+
-- ripgrep (`rg` command)
-- fzf-lua (optional, for file picker functionality)
+- Neovim 0.10+
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` in `PATH`)
+- [fzf-lua](https://github.com/ibhagwan/fzf-lua) (optional, for pickers, mode selection, and confirmation prompts)
+- [bat](https://github.com/sharkdp/bat) (optional, for syntax-highlighted file previews)
+- [which-key.nvim](https://github.com/folke/which-key.nvim) (optional, auto-registers the `<leader>\` group in the replace panel)
 
 ## Installation
 
@@ -37,26 +40,71 @@ https://github.com/user-attachments/assets/09c99d28-3cfe-48dc-96c3-9bf5bd6bf17e
 }
 ```
 
-## Usage
-
-### Commands
-
-- `:RgSearch` - Start interactive search
-
-### Lua API
+## Configuration
 
 ```lua
--- Start search
-require("rg-lua").search()
+require("rg-lua").setup({
+  width_percent = 0.5,      -- Width of the side buffer (fraction of editor columns)
+  use_main_buffer = false,  -- Open in the current window instead of a side split
+  prefill_filetype = true,  -- Prefill Filetype / Files Filter in repo scope with current file's extension (e.g. *.lua)
+})
 ```
+
+## Commands
+
+| Command                    | Description                                                                       |
+| -------------------------- | --------------------------------------------------------------------------------- |
+| `:RgSearch`                | Start interactive multi-term search                                               |
+| `:RgFiles`                 | Prompt for terms (AND/OR) and pick matching files in `fzf-lua`                    |
+| `:RgReplace [pattern]`     | Open interactive Search & Replace across the repo (supports visual selection)     |
+| `:RgReplace! [pattern]`    | Same as `:RgReplace`, forcing filetype filter prefill even if disabled in config  |
+| `:RgReplaceFile [pattern]` | Open interactive Search & Replace scoped to the current file (supports selection) |
+
+> Visual mode: running `:'<,'>RgReplace` or `:'<,'>RgReplaceFile` on a single-line selection prefills `Search` with the selected text and enables fixed-string (`-F`) mode.
+
+## Lua API
+
+```lua
+local rg = require("rg-lua")
+
+-- Start interactive search
+rg.search()
+
+-- Open Search & Replace panel (whole repo)
+rg.replace()
+
+-- Open Search & Replace with options
+rg.replace({
+  search = "foo",
+  replace = "bar",
+  files_filter = "*.lua !*test*", -- or filetype = "lua"
+  paths = "lua/",
+  flags = "-w",
+  fixed_strings = false,
+  case_mode = "smart", -- "smart" | "ignore" | "sensitive"
+  hidden = false,
+  prefill_filetype = true,
+  start_insert = true,
+})
+
+-- Open Search & Replace scoped to the current file
+rg.replace_file()
+
+-- Close active Search & Replace panel
+rg.close_replace()
+```
+
+---
+
+## Interactive Search (`:RgSearch`)
 
 ### Search Flow
 
 1. Enter search terms (space-separated)
 2. Choose search mode:
-   - **Single term**: "All Results" vs "Unique Files Only"
-   - **Multiple terms**: "OR Search", "AND Search", "Unique OR", "Unique AND"
-3. View results grouped by file with syntax highlighting
+   - **Single term**: `All Results` vs `Unique Files Only`
+   - **Multiple terms**: `OR Search`, `AND Search`, `Unique OR`, `Unique AND`
+3. View grouped results with syntax highlighting
 
 ### Search Modes Explained
 
@@ -66,27 +114,59 @@ require("rg-lua").search()
 
 ### Key Bindings in Results Buffer
 
-| Key    | Action                                         |
-| ------ | ---------------------------------------------- |
-| `q`    | Close results window                           |
-| `<CR>` | Open fzf file picker to select and edit a file |
-| `s`    | Save results to markdown file                  |
+| Key    | Action                                                                                     |
+| ------ | ------------------------------------------------------------------------------------------ |
+| `<CR>` | On a match or file line: jump to that file and line; elsewhere: open `fzf-lua` file picker |
+| `s`    | Save results to a `.txt` file                                                              |
+| `q`    | Close results window (or return to previous buffer in `use_main_buffer` mode)              |
+
+---
+
+## Interactive Search & Replace (`:RgReplace` / `:RgReplaceFile`)
+
+The Search & Replace panel opens a live editable form above a grouped match list (or `-` / `+` inline diff preview when `Replace` is non-empty).
+
+- **Input fields (Repo scope)**: `Search`, `Replace`, `Filetype / Files Filter`, `Paths`, `Flags`
+- **Input fields (File scope)**: `Search`, `Replace`, `Flags`
+- **Target row**: Always displayed above the results divider (`Whole Repo`, selected paths, or the active file). Press `<CR>` on it to switch targets.
+- **Triggering search**: Type in Insert mode and press `<Esc>` to search immediately; Normal-mode edits automatically re-search after a short debounce.
+- **Filetype / Files Filter syntax**: Accepts space- or comma-separated ripgrep file types (`lua`, `!json`, `type:ts`, `!type:md`), extension shorthands (`.tsx`, `!.test.ts`), and globs (`*.lua`, `!*test*`).
+- **Safe replacements**: Every replacement asks for confirmation. File scope operates on the live buffer (including unsaved edits) and preserves Neovim undo history. Repo scope updates loaded buffers in-place (auto-writing unmodified buffers) and writes unopened files on disk while preserving line endings.
+
+### Key Bindings in Search & Replace Panel
+
+#### Navigation & General
+
+| Mode | Key                 | Action                                                                                |
+| ---- | ------------------- | ------------------------------------------------------------------------------------- |
+| n, i | `<Tab>` / `<S-Tab>` | Cycle forward/backward through input fields (includes the `Target` row in Normal)     |
+| i    | `<CR>`              | Move to next input field (or exit Insert mode on the last field)                      |
+| n    | `<CR>`              | On match/file: jump to location; on `Target`: change target; on input: search/replace |
+| n    | `r`                 | In results area: replace just the match line or file under cursor                     |
+| n    | `R`                 | In results area: replace all matches                                                  |
+| n    | `q`                 | In results area: close panel (normal `q` still works on input lines)                  |
+| n    | `<leader>q`         | Close panel from anywhere in the buffer                                               |
+
+#### Panel Actions (`<leader>\`)
+
+| Key          | Action                                                                          |
+| ------------ | ------------------------------------------------------------------------------- |
+| `<leader>\r` | Replace all matches                                                             |
+| `<leader>\l` | Contextual replace (choose this line / this file / all matches on a match line) |
+| `<leader>\s` | Toggle scope between `file` and `repo`                                          |
+| `<leader>\t` | Change target (`Current File`, `Whole Repo`, `Pick File...`, `Open Buffers...`) |
+| `<leader>\c` | Cycle case mode (`Smart Case` → `Ignore Case` → `Case Sensitive`)               |
+| `<leader>\f` | Toggle Fixed Strings (`-F`) vs Regex                                            |
+| `<leader>\h` | Toggle Hidden Files (`--hidden`, excluding `.git`)                              |
+| `<leader>\q` | Close panel                                                                     |
+
+---
 
 ## Syntax Highlighting
 
-The results buffer uses custom syntax highlighting to improve readability:
-
-- **Headers** - Search metadata (terms, mode, date, file count)
-- **File paths** - Files containing matches
-- **Line numbers** - `15:` format for easy navigation
-- **Search terms** - Highlighted throughout results for quick identification
-
-### Highlight Groups
-
-You can customize the colors by setting these highlight groups in your colorscheme or init.lua:
+### Search Results Highlight Groups
 
 ```lua
--- Headers (Search Terms, Mode, Date, Found X files)
 "RgResultsHeader"
 "RgResultsFile"
 "RgResultsFileList"
@@ -95,62 +175,18 @@ You can customize the colors by setting these highlight groups in your colorsche
 "RgResultsContent"
 ```
 
-## Tips & Tricks
+### Search & Replace Highlight Groups
 
-- Use **Unique** modes to quickly discover which files contain your search terms
-- **AND Search** is perfect for finding complex patterns (e.g., "function" AND "async")
-- **OR Search** casts a wider net when you're not sure of exact terminology
-- The file picker (`<CR>`) includes preview with `bat` if available
-- Save results (`s`) for documentation or sharing with team members
+All replace panel highlight groups link to standard Neovim groups by default (`default = true`) and can be customized in your colorscheme:
 
-## File Output Format
+- **Header & form**: `RgReplaceTitle`, `RgReplaceBadgeRepo`, `RgReplaceBadgeFile`, `RgReplaceBadgeActive`, `RgReplaceBadgeDim`, `RgReplaceHint`, `RgReplaceLabel`, `RgReplaceLabelIcon`, `RgReplacePlaceholder`, `RgReplaceSeparator`
+- **Status**: `RgReplaceStatus`, `RgReplaceStatusOk`, `RgReplaceStatusWarn`, `RgReplaceStatusError`
+- **Results & diff**: `RgReplaceFileIcon`, `RgReplaceFilePath`, `RgReplaceFileCount`, `RgReplaceLineNr`, `RgReplaceGutter`, `RgReplaceMatch`, `RgReplaceDiffDelete`, `RgReplaceDiffAdd`, `RgReplaceDiffSignDelete`, `RgReplaceDiffSignAdd`, `RgReplaceMatchDelete`, `RgReplaceMatchAdd`
 
-When saving results, the plugin preserves the clean grouped format:
+## Testing
 
-- Plain text file with `.txt` extension
-- Maintains all search metadata and grouping
-- Perfect for sharing or archiving search results
+Run the test suite in headless Neovim:
 
-## Configuration
-
-To change the width of the results buffer, you can set this in your Neovim configuration:
-
-```lua
-require("rg-lua").setup({
-  use_main_buffer = true,
-  width_percent = 0.3
-})
-```
-
-## Example
-
-Search for "function" and "local":
-
-```
-Search terms: function local
-Search mode: AND Search
-```
-
-Results will show lines containing both "function" AND "local", grouped by file:
-
-```
-Search Terms: function local
-Search Mode: AND Search
-Date: 2024-01-15 10:30:45
-
-Found 3 files:
-./init.lua
-./search.lua
-./utils.lua
-
-./init.lua
-15:local function setup_commands()
-42:  local function validate_input()
-
-./search.lua
-23:local function validate_terms(terms)
-56:local function build_pattern()
-
-./utils.lua
-8:local function create_buffer()
+```bash
+nvim --headless -u NONE --cmd "let mapleader = ' '" --cmd "set rtp+=." -l tests/run.lua
 ```

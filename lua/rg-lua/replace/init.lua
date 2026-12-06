@@ -51,6 +51,9 @@ end
 function M.setup()
 	vim.api.nvim_create_user_command("RgReplace", function(cmd_opts)
 		local opts = { scope = "repo" }
+		if cmd_opts.bang then
+			opts.prefill_filetype = true
+		end
 		if cmd_opts.args and cmd_opts.args ~= "" then
 			opts.search = cmd_opts.args
 		elseif cmd_opts.range > 0 then
@@ -62,9 +65,10 @@ function M.setup()
 		end
 		M.open(opts)
 	end, {
+		bang = true,
 		range = true,
 		nargs = "*",
-		desc = "Search and replace across the whole repo",
+		desc = "Search and replace across the whole repo (! prefills current filetype)",
 	})
 
 	vim.api.nvim_create_user_command("RgReplaceFile", function(cmd_opts)

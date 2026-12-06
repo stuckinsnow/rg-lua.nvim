@@ -35,11 +35,14 @@ return {
 		end,
 	},
 	{
-		name = "parse_files_filter handles filetypes, negated filetypes, and globs",
+		name = "parse_files_filter handles filetypes, negated filetypes, dot extensions, and globs",
 		fn = function()
-			local args = parse.parse_files_filter("lua, !md, *.tsx, !*test*, Makefile")
+			local args = parse.parse_files_filter("lua, !md, .tsx, !.css, *.js, !*test*, Makefile")
 			assert(
-				vim.deep_equal(args, { "-t", "lua", "-T", "md", "-g", "*.tsx", "-g", "!*test*", "-g", "Makefile" }),
+				vim.deep_equal(
+					args,
+					{ "-t", "lua", "-T", "md", "-g", "*.tsx", "-g", "!*.css", "-g", "*.js", "-g", "!*test*", "-g", "Makefile" }
+				),
 				"unexpected args: " .. vim.inspect(args)
 			)
 		end,

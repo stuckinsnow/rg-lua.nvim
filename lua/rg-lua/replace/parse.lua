@@ -170,6 +170,14 @@ function M.parse_files_filter(filter_text)
 		elseif neg_explicit_type then
 			table.insert(args, "-T")
 			table.insert(args, neg_explicit_type)
+		elseif token:match("^%.[^/%.]+$") then
+			-- Shorthand extension like `.tsx` -> `*.tsx`
+			table.insert(args, "-g")
+			table.insert(args, "*" .. token)
+		elseif token:match("^!%.[^/%.]+$") then
+			-- Negated shorthand extension like `!.tsx` -> `!*.tsx`
+			table.insert(args, "-g")
+			table.insert(args, "!*" .. token:sub(2))
 		elseif token:find("[%*%?%[%{/%.]") then
 			table.insert(args, "-g")
 			table.insert(args, token)

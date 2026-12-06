@@ -4,6 +4,7 @@ local M = {}
 M.config = {
 	width_percent = 0.5, -- default width for side buffer
 	use_main_buffer = false, -- use main buffer instead of side buffer
+	prefill_filetype = true, -- prefill Files Filter with current file's extension (e.g. *.tsx)
 }
 
 function M.setup(opts)
