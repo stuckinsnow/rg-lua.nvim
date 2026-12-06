@@ -460,6 +460,9 @@ end
 
 function M.move_field(state, delta, insert_mode)
 	local rows = render.input_rows(state)
+	if not insert_mode and state.scope == "file" then
+		table.insert(rows, render.ROW_TARGET)
+	end
 	local cur_row = vim.api.nvim_win_get_cursor(0)[1]
 	local idx = nil
 	for i, r in ipairs(rows) do

@@ -103,6 +103,8 @@ return {
 				hit(s.buf, "n", "<Tab>")
 				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 8)
 				hit(s.buf, "n", "<Tab>")
+				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 9, "Expected Tab to land on Target row (9)")
+				hit(s.buf, "n", "<Tab>")
 				assert(vim.api.nvim_win_get_cursor(s.win)[1] == 4)
 			end)
 		end,
